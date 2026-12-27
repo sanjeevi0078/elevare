@@ -1,5 +1,7 @@
-import pytest
 import os
+import tempfile
+
+import pytest
 from unittest.mock import MagicMock
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -8,15 +10,22 @@ from sqlalchemy.pool import StaticPool
 
 # Set testing environment variables
 os.environ["TESTING"] = "True"
-os.environ["DATABASE_URL"] = "sqlite:///:memory:"
-os.environ["REDIS_URL"] = "redis://mock:6379/0"
+os.environ["USE_SQLITE"] = "true"
+# A throwaway file, so a test run can never touch a developer's own elevare.db
+os.environ["SQLITE_PATH"] = os.path.join(tempfile.mkdtemp(prefix="elevare-test-"), "test.db")
+os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
 os.environ["GROQ_API_KEY"] = "mock_groq_key"
 os.environ["GITHUB_TOKEN"] = "mock_github_token"
 os.environ["SERPAPI_API_KEY"] = "mock_serp_key"
 os.environ["USE_SIMPLE_PARSE_FIRST"] = "false"
 
+# services.mcp_service opens a Google Trends session at import time.
+# Tests must not depend on the network, so replace the client first.
+import pytrends.request
+pytrends.request.TrendReq = MagicMock()
+
 # Import app and db after setting env vars
-from db.database import Base, get_db
+from db.database import Base, engine as app_engine, get_db, get_sync_db
 # Ensure models are registered with Base.metadata
 import models.user_models
 
@@ -29,6 +38,13 @@ engine = create_engine(
     poolclass=StaticPool,
 )
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+@pytest.fixture(scope="session", autouse=True)
+def app_tables():
+    """Create the tables in the throwaway database."""
+    Base.metadata.create_all(bind=app_engine)
+    yield
+
 
 @pytest.fixture(scope="function")
 def db_session():
@@ -90,6 +106,7 @@ def client(db_session, mock_redis, mock_external_apis):
             pass
             
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_sync_db] = override_get_db
     
     with TestClient(app) as c:
         yield c

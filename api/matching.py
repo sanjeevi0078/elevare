@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from config import settings
 from logger import logger
 from exceptions import DatabaseError, UserNotFoundError, ExternalServiceError
-from db.database import get_db
+from db.database import get_sync_db
 from models.user_models import User
 from services.matching_service import MatchingService
 from services.cofounder_matching_engine import get_smart_matches, AIMatchResult
@@ -48,7 +48,7 @@ class MatchOut(BaseModel):
 
 # --- User Endpoints ---
 @router.post("/users", response_model=UserOut)
-def create_user(payload: UserCreate, db: Session = Depends(get_db)) -> UserOut:
+def create_user(payload: UserCreate, db: Session = Depends(get_sync_db)) -> UserOut:
     svc = MatchingService(db)
     try:
         return svc.create_user(
@@ -67,12 +67,12 @@ def create_user(payload: UserCreate, db: Session = Depends(get_db)) -> UserOut:
 
 
 @router.get("/users", response_model=List[UserOut])
-def list_users(db: Session = Depends(get_db)) -> List[UserOut]:
+def list_users(db: Session = Depends(get_sync_db)) -> List[UserOut]:
     svc = MatchingService(db)
     return svc.list_users()
 
 @router.get("/users/{user_id}", response_model=UserOut)
-def get_user(user_id: int, db: Session = Depends(get_db)) -> UserOut:
+def get_user(user_id: int, db: Session = Depends(get_sync_db)) -> UserOut:
     """Fetch a single user profile.
 
     Added to support frontend match detail modals without pulling all users.
@@ -85,7 +85,7 @@ def get_user(user_id: int, db: Session = Depends(get_db)) -> UserOut:
 
 
 @router.get("/matches/{user_id}", response_model=List[MatchOut])
-def get_matches(user_id: int, limit: int = 20, db: Session = Depends(get_db)) -> List[MatchOut]:
+def get_matches(user_id: int, limit: int = 20, db: Session = Depends(get_sync_db)) -> List[MatchOut]:
     svc = MatchingService(db)
     pairs = svc.get_matches(user_id, limit=limit)
     return [{"user": u, "score": s} for (u, s) in pairs]
@@ -195,7 +195,7 @@ class OutreachDraftResponse(BaseModel):
 
 
 @router.post("/find-cofounders", response_model=List[AICofounderMatchResponse])
-def find_cofounders_by_idea(request: IdeaMatchRequest, db: Session = Depends(get_db)):
+def find_cofounders_by_idea(request: IdeaMatchRequest, db: Session = Depends(get_sync_db)):
     """
     AI Headhunter Endpoint:
     1. Analyzes Idea
@@ -238,7 +238,7 @@ def find_cofounders_by_idea(request: IdeaMatchRequest, db: Session = Depends(get
 
 
 @router.post("/hybrid-profiles", response_model=HybridProfilesEnvelope)
-def get_hybrid_profiles(request: IdeaMatchRequest, db: Session = Depends(get_db)) -> HybridProfilesEnvelope:
+def get_hybrid_profiles(request: IdeaMatchRequest, db: Session = Depends(get_sync_db)) -> HybridProfilesEnvelope:
     """Return a merged list of real technical profiles (GitHub + local DB) and synthetic business/operations/medical personas.
 
     Steps:

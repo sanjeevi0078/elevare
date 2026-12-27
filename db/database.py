@@ -42,8 +42,9 @@ if DATABASE_URL.startswith("postgresql+asyncpg"):
     SYNC_DATABASE_URL = DATABASE_URL.replace("+asyncpg", "+psycopg2")
 
 # SQLite fallback for local development without Docker
-SQLITE_URL = "sqlite+aiosqlite:///./elevare.db"
-SYNC_SQLITE_URL = "sqlite:///./elevare.db"
+SQLITE_PATH = os.getenv("SQLITE_PATH", "./elevare.db")
+SQLITE_URL = f"sqlite+aiosqlite:///{SQLITE_PATH}"
+SYNC_SQLITE_URL = f"sqlite:///{SQLITE_PATH}"
 
 # Detect if we should use SQLite (for testing/local dev)
 USE_SQLITE = os.getenv("USE_SQLITE", "false").lower() == "true"

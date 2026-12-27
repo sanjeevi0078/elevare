@@ -8,9 +8,20 @@ Tests cover:
 - Error handling
 """
 
+import os
+
 import pytest
+import redis
 from fastapi.testclient import TestClient
 from main import app
+
+
+def _redis_available() -> bool:
+    try:
+        return redis.from_url(os.environ["REDIS_URL"], socket_connect_timeout=1).ping()
+    except Exception:
+        return False
+
 
 client = TestClient(app)
 
@@ -119,6 +130,7 @@ class TestRefineIdeaEndpoint:
 class TestValidationFlowEndpoint:
     """Test the integration test endpoint."""
 
+    @pytest.mark.skipif(not _redis_available(), reason="needs a running Redis server")
     def test_validation_flow_passes(self):
         """Test that /test-validation-flow returns passing results."""
         response = client.get("/test-validation-flow")

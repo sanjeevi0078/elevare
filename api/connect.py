@@ -10,7 +10,7 @@ import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 
-from db.database import get_db
+from db.database import get_sync_db
 from models.user_models import User
 from logger import logger
 from config import settings
@@ -36,7 +36,7 @@ class ConnectionResponse(BaseModel):
 @router.post("/send", response_model=ConnectionResponse)
 async def send_connection_request(
     request: ConnectionRequest,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_sync_db)
 ):
     """
     Send a connection request to a potential cofounder.
@@ -152,7 +152,7 @@ def send_email(to_email: str, subject: str, body: str, from_name: str = "Elevare
 
 
 @router.get("/history/{user_id}")
-async def get_connection_history(user_id: int, db: Session = Depends(get_db)):
+async def get_connection_history(user_id: int, db: Session = Depends(get_sync_db)):
     """
     Get connection request history for a user
     (Future: Store in database for tracking)

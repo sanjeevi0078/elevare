@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from pydantic import BaseModel, EmailStr
 
 from config import settings
-from db.database import get_db
+from db.database import get_sync_db
 from models.user_models import User, Skill
 from services.auth_service import AuthService
 from exceptions import AuthenticationError, ConflictError, UserNotFoundError
@@ -33,7 +33,7 @@ class UserRegister(BaseModel):
 
 
 @router.post("/register", response_model=Token)
-def register(user_in: UserRegister, db: Session = Depends(get_db)) -> Any:
+def register(user_in: UserRegister, db: Session = Depends(get_sync_db)) -> Any:
     """
     Register a new user.
     """
@@ -89,7 +89,7 @@ def register(user_in: UserRegister, db: Session = Depends(get_db)) -> Any:
 
 
 @router.post("/login", response_model=Token)
-def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)) -> Any:
+def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_sync_db)) -> Any:
     """
     OAuth2 compatible token login, get an access token for future requests.
     """
