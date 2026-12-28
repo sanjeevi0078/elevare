@@ -9,6 +9,7 @@ real JWT-authenticated multi-tenant principals (`founder`, `other_tenant`, `admi
 from __future__ import annotations
 
 import os
+import time
 import uuid
 from unittest.mock import MagicMock
 
@@ -44,6 +45,12 @@ os.environ.pop("GROQ_API_KEY", None)
 os.environ.pop("OPENAI_API_KEY", None)
 
 from db.database import Base, build_database_urls, get_db, get_sync_db  # noqa: E402
+from models.durable_models import (  # noqa: E402, F401
+    AgentRun,
+    AgentRunEvent,
+    ApprovalRequest,
+    IdempotencyRecord,
+)
 from models.user_models import Skill, Tenant, User  # noqa: E402
 from services.auth_service import AuthService  # noqa: E402
 
@@ -56,13 +63,16 @@ TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_
 
 
 class InMemoryFakeRedis:
-    """Minimal Redis double supporting strings, lists, hashes, and SCAN for unit tests."""
+    """Minimal Redis double supporting strings, lists, hashes, SCAN, and Redis Streams."""
 
     def __init__(self):
         self.kv: dict[str, str] = {}
         self.lists: dict[str, list[str]] = {}
         self.hashes: dict[str, dict[str, str]] = {}
         self.counters: dict[str, int] = {}
+        self.streams: dict[str, list[tuple[str, dict[str, str]]]] = {}
+        self.stream_seq: dict[str, int] = {}
+        self.stream_groups: dict[str, dict[str, dict]] = {}
 
     def ping(self) -> bool:
         return True
@@ -118,6 +128,105 @@ class InMemoryFakeRedis:
         keys = [k for k in self.kv.keys() if fnmatch.fnmatch(k, match)]
         return 0, keys
 
+    # --- Redis Streams primitives (XGROUP, XADD, XREADGROUP, XACK, XAUTOCLAIM, XRANGE, XLEN) ---
+
+    def xgroup_create(self, name: str, groupname: str, id: str = "0", mkstream: bool = False):
+        if mkstream and name not in self.streams:
+            self.streams[name] = []
+        if name not in self.streams:
+            raise RuntimeError(f"ERR The XGROUP subcommand requires the key to exist: {name}")
+        groups = self.stream_groups.setdefault(name, {})
+        if groupname in groups:
+            raise RuntimeError("BUSYGROUP Consumer Group name already exists")
+        start_idx = 0 if id == "0" else len(self.streams[name])
+        groups[groupname] = {"last_idx": start_idx, "pending": {}}
+        return True
+
+    def xadd(self, name: str, fields: dict, id: str = "*") -> str:
+        seq = self.stream_seq.get(name, 0) + 1
+        self.stream_seq[name] = seq
+        msg_id = f"{seq}-0" if id == "*" else str(id)
+        normalized = {str(k): str(v) for k, v in fields.items()}
+        self.streams.setdefault(name, []).append((msg_id, normalized))
+        return msg_id
+
+    def xreadgroup(
+        self,
+        groupname: str,
+        consumername: str,
+        streams: dict[str, str],
+        count: int | None = None,
+        block: int | None = None,
+    ):
+        now_ms = int(time.time() * 1000)
+        result = []
+        for stream_name, read_id in streams.items():
+            group = self.stream_groups.get(stream_name, {}).get(groupname)
+            if group is None:
+                raise RuntimeError(f"NOGROUP No such consumer group '{groupname}'")
+            entries = self.streams.get(stream_name, [])
+            if read_id == ">":
+                idx = group["last_idx"]
+                slice_end = len(entries) if count is None else min(len(entries), idx + count)
+                delivered = entries[idx:slice_end]
+                group["last_idx"] = slice_end
+                for mid, fields in delivered:
+                    group["pending"][mid] = {
+                        "consumer": consumername,
+                        "delivered_ms": now_ms,
+                        "fields": dict(fields),
+                    }
+                if delivered:
+                    result.append((stream_name, delivered))
+        return result
+
+    def xack(self, name: str, groupname: str, *ids: str) -> int:
+        group = self.stream_groups.get(name, {}).get(groupname)
+        if not group:
+            return 0
+        acked = 0
+        for mid in ids:
+            if mid in group["pending"]:
+                del group["pending"][mid]
+                acked += 1
+        return acked
+
+    def xautoclaim(
+        self,
+        name: str,
+        groupname: str,
+        consumername: str,
+        min_idle_time: int = 0,
+        start_id: str = "0-0",
+        count: int = 10,
+    ):
+        group = self.stream_groups.get(name, {}).get(groupname)
+        if not group:
+            return ("0-0", [], [])
+        now_ms = int(time.time() * 1000)
+        claimed = []
+        for mid, meta in list(group["pending"].items()):
+            if len(claimed) >= count:
+                break
+            if (now_ms - meta["delivered_ms"]) >= min_idle_time:
+                meta["consumer"] = consumername
+                meta["delivered_ms"] = now_ms
+                claimed.append((mid, dict(meta["fields"])))
+        return ("0-0", claimed, [])
+
+    def xrange(self, name: str, min: str = "-", max: str = "+", count: int | None = None):
+        entries = list(self.streams.get(name, []))
+        if count is not None:
+            entries = entries[:count]
+        return entries
+
+    def xlen(self, name: str) -> int:
+        return len(self.streams.get(name, []))
+
+    def xpending(self, name: str, groupname: str) -> dict:
+        group = self.stream_groups.get(name, {}).get(groupname)
+        return {"pending": len(group["pending"]) if group else 0}
+
     @property
     def connection_pool(self):
         return MagicMock(connection_kwargs={"db": 0})
@@ -125,7 +234,35 @@ class InMemoryFakeRedis:
 
 def _truncate_all_tables():
     with test_engine.begin() as conn:
-        conn.execute(text("TRUNCATE TABLE user_skills, skills, users, tenants RESTART IDENTITY CASCADE"))
+        conn.execute(
+            text(
+                "TRUNCATE TABLE agent_run_events, approval_requests, idempotency_keys, "
+                "agent_runs, user_skills, skills, users, tenants RESTART IDENTITY CASCADE"
+            )
+        )
+        # Clean LangGraph checkpoint state between tests while preserving checkpoint_migrations
+        existing_cp_tables = [
+            row[0]
+            for row in conn.execute(
+                text(
+                    "SELECT tablename FROM pg_tables "
+                    "WHERE schemaname = 'public' "
+                    "AND tablename IN ('checkpoints', 'checkpoint_blobs', 'checkpoint_writes')"
+                )
+            ).fetchall()
+        ]
+        if existing_cp_tables:
+            conn.execute(
+                text(
+                    f"TRUNCATE TABLE {', '.join(existing_cp_tables)} RESTART IDENTITY CASCADE"
+                )
+            )
+    try:
+        from api.agent import CONVERSATIONS
+
+        CONVERSATIONS.clear()
+    except Exception:
+        pass
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -158,6 +295,7 @@ def mock_redis(mocker):
     mocker.patch("api.ideas.get_redis", return_value=fake)
     mocker.patch("api.roadmap.get_redis", return_value=fake)
     mocker.patch("api.market_profile.get_redis", return_value=fake)
+    mocker.patch("api.agent.get_redis", return_value=fake)
     try:
         import api.validation as val_mod
 

@@ -53,13 +53,21 @@ class Settings(BaseSettings):
     DATABASE_POOL_RECYCLE: int = Field(default=3600)
 
     # ==========================================
-    # REDIS CONFIGURATION
+    # REDIS CONFIGURATION & DURABLE EXECUTION STREAMS
     # ==========================================
     REDIS_URL: str = Field(default="redis://localhost:6379/0")
     REDIS_PASSWORD: Optional[str] = Field(default=None)
     REDIS_MAX_CONNECTIONS: int = Field(default=10)
     REDIS_SOCKET_TIMEOUT: int = Field(default=5)
     REDIS_SOCKET_CONNECT_TIMEOUT: int = Field(default=5)
+
+    AGENT_STREAM_KEY: str = Field(default="elevare:agent_jobs")
+    AGENT_CONSUMER_GROUP: str = Field(default="elevare_workers")
+    AGENT_DLQ_STREAM_KEY: str = Field(default="elevare:agent_jobs:dlq")
+    AGENT_JOB_MAX_RETRIES: int = Field(default=3, ge=1, le=20)
+    AGENT_CLAIM_IDLE_MS: int = Field(default=60_000, ge=1_000, le=3_600_000)
+    IDEMPOTENCY_TTL_SECONDS: int = Field(default=86_400, ge=60, le=2_592_000)
+    IDEMPOTENCY_LEASE_SECONDS: int = Field(default=120, ge=1, le=3_600)
 
     # ==========================================
     # SECURITY & AUTHENTICATION

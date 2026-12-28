@@ -12,17 +12,20 @@ import json
 import os
 from datetime import datetime, timezone
 from operator import add
-from typing import Annotated, List, Literal, TypedDict
+from typing import Annotated, Any, Callable, Dict, List, Literal, Optional, TypedDict
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langgraph.graph import END, StateGraph
 from langgraph.prebuilt import ToolNode
+from langgraph.types import interrupt
 
+from contracts.tools import TOOL_REGISTRY
 from exceptions import BudgetExceededError, ModelGatewayUnavailableError
 from observability.telemetry import chain_span
 from services.agent_tools import (
     ALL_TOOLS,
     analyze_legal_requirements,
+    execute_idempotent_tool,
     find_compatible_cofounders,
     find_funding_options,
     send_team_notification,
@@ -64,7 +67,10 @@ class AgentState(TypedDict):
     # Final Output
     final_report: str
 
-    # Control Flow
+    # Durable Execution & HITL Control
+    run_id: str
+    hitl_enabled: bool
+    approval_outcome: dict
     next_action: str
 
 
@@ -379,27 +385,132 @@ async def final_report_node(state: AgentState) -> dict:
             final_report = context
             msg_pair = [human_msg, AIMessage(content="Report generated (degraded mode)")]
 
-        team_id = state.get("team_id", "default")
-        try:
-            await send_team_notification.ainvoke(
-                {
-                    "team_id": team_id,
-                    "message": "✅ Your Startup Readiness Report is complete!",
-                    "idempotency_key": f"report-notify-{team_id}-{abs(hash(state['raw_idea']))}",
-                }
-            )
-        except Exception:
-            pass
+        if not state.get("hitl_enabled"):
+            team_id = state.get("team_id", "default")
+            try:
+                await send_team_notification.ainvoke(
+                    {
+                        "team_id": team_id,
+                        "message": "✅ Your Startup Readiness Report is complete!",
+                        "idempotency_key": f"report-notify-{team_id}-{abs(hash(state['raw_idea']))}",
+                    }
+                )
+            except Exception:
+                pass
 
         return {
             "messages": msg_pair,
             "final_report": final_report,
+            "next_action": "dispatch_notifications" if state.get("hitl_enabled") else "end",
+        }
+
+
+async def dispatch_notifications_node(state: AgentState) -> dict:
+    """Dedicated Tier-2 EXTERNAL_MUTATING HITL gate executed after `final_report`.
+
+    Safeguards:
+    - Performs ZERO database writes before `interrupt(...)` because resuming via
+      `Command(resume=...)` replays this node from the top.
+    - Approval persistence happens outside the node in the worker/runner with an
+      idempotent unique guard on `(tenant_id, run_id, idempotency_key)`.
+    - Upon approval, executes `send_team_notification` strictly through PostgreSQL
+      `IdempotencyLedger` so retries never duplicate external notifications.
+    """
+    tenant_id = state.get("tenant_id", "default")
+    team_id = state.get("team_id", "default")
+    run_id = state.get("run_id") or f"run-{abs(hash(state.get('raw_idea', '')))}"
+    tool_spec = TOOL_REGISTRY["send_team_notification"]
+    idempotency_key = f"hitl-notify-{run_id}"
+    overall_score = float(state.get("overall_score", 0.0) or 0.0)
+    message = (
+        f"Startup Readiness Report approved & ready for team review "
+        f"(overall score: {overall_score:.2f})."
+    )
+    tool_args = {
+        "team_id": team_id,
+        "message": message,
+        "idempotency_key": idempotency_key,
+    }
+
+    with chain_span("dispatch_notifications", tenant_id=tenant_id):
+        if state.get("hitl_enabled", True) and tool_spec.annotations.requires_hitl:
+            decision_payload = interrupt(
+                {
+                    "type": "hitl_approval_required",
+                    "tool_name": tool_spec.name,
+                    "risk_tier": tool_spec.annotations.risk_tier.value,
+                    "args": tool_args,
+                    "idempotency_key": idempotency_key,
+                    "run_id": run_id,
+                    "tenant_id": tenant_id,
+                }
+            )
+        else:
+            decision_payload = {"approved": True, "reason": "hitl_disabled"}
+
+        approved = bool(
+            isinstance(decision_payload, dict) and decision_payload.get("approved", False)
+        )
+        if not approved:
+            reason = (
+                decision_payload.get("reason")
+                if isinstance(decision_payload, dict)
+                else "Rejected by reviewer"
+            )
+            return {
+                "messages": [
+                    AIMessage(
+                        content=(
+                            "External team notification skipped after human rejection"
+                            + (f": {reason}" if reason else ".")
+                        )
+                    )
+                ],
+                "approval_outcome": {
+                    "status": "rejected",
+                    "tool_name": tool_spec.name,
+                    "idempotency_key": idempotency_key,
+                    "executed": False,
+                    "reason": reason,
+                },
+                "next_action": "end",
+            }
+
+        from db.database import SessionLocal
+
+        with SessionLocal() as db:
+            tool_result = await execute_idempotent_tool(
+                db,
+                tenant_id=tenant_id,
+                idempotency_key=idempotency_key,
+                tool_name=tool_spec.name,
+                args=tool_args,
+                executor_coro_factory=lambda: send_team_notification.ainvoke(tool_args),
+            )
+
+        return {
+            "messages": [
+                AIMessage(content=f"Approved team notification dispatched (key={idempotency_key}).")
+            ],
+            "approval_outcome": {
+                "status": "approved",
+                "tool_name": tool_spec.name,
+                "idempotency_key": idempotency_key,
+                "executed": bool(tool_result.get("ok", False)),
+                "tool_result": tool_result,
+            },
             "next_action": "end",
         }
 
 
 async def notify_team(state: AgentState, message: str):
-    """Send real-time updates to the team's tenant-scoped room via WebSockets."""
+    """Send real-time updates to the team's tenant-scoped room via WebSockets.
+
+    Skipped in durable HITL mode (`hitl_enabled=True`) so zero external room
+    broadcasts occur prior to explicit human sign-off at `dispatch_notifications`.
+    """
+    if state.get("hitl_enabled"):
+        return
     team_id = state.get("team_id")
     if team_id:
         notification = json.dumps(
@@ -421,14 +532,26 @@ async def notify_team(state: AgentState, message: str):
 tool_node = ToolNode(ALL_TOOLS)
 
 
-def create_workflow() -> StateGraph:
+def create_workflow(
+    *,
+    include_hitl_gate: bool = False,
+    node_overrides: Optional[Dict[str, Callable[..., Any]]] = None,
+) -> StateGraph:
+    overrides = node_overrides or {}
     workflow = StateGraph(AgentState)
-    workflow.add_node("idea_validation", idea_validation_node)
-    workflow.add_node("dimensional_analysis", dimensional_analysis_node)
-    workflow.add_node("team_building", team_building_node)
-    workflow.add_node("funding_analysis", funding_analysis_node)
-    workflow.add_node("legal_compliance", legal_compliance_node)
-    workflow.add_node("final_report", final_report_node)
+    workflow.add_node("idea_validation", overrides.get("idea_validation", idea_validation_node))
+    workflow.add_node(
+        "dimensional_analysis", overrides.get("dimensional_analysis", dimensional_analysis_node)
+    )
+    workflow.add_node("team_building", overrides.get("team_building", team_building_node))
+    workflow.add_node("funding_analysis", overrides.get("funding_analysis", funding_analysis_node))
+    workflow.add_node("legal_compliance", overrides.get("legal_compliance", legal_compliance_node))
+    workflow.add_node("final_report", overrides.get("final_report", final_report_node))
+    if include_hitl_gate:
+        workflow.add_node(
+            "dispatch_notifications",
+            overrides.get("dispatch_notifications", dispatch_notifications_node),
+        )
     if os.getenv("ENABLE_TOOL_NODE", "0") in {"1", "true", "True"}:
         workflow.add_node("tools", tool_node)
 
@@ -438,8 +561,23 @@ def create_workflow() -> StateGraph:
     workflow.add_edge("team_building", "funding_analysis")
     workflow.add_edge("funding_analysis", "legal_compliance")
     workflow.add_edge("legal_compliance", "final_report")
-    workflow.add_edge("final_report", END)
+    if include_hitl_gate:
+        workflow.add_edge("final_report", "dispatch_notifications")
+        workflow.add_edge("dispatch_notifications", END)
+    else:
+        workflow.add_edge("final_report", END)
     return workflow
+
+
+def create_durable_workflow(
+    checkpointer: Any,
+    *,
+    include_hitl_gate: bool = True,
+    node_overrides: Optional[Dict[str, Callable[..., Any]]] = None,
+):
+    """Compile the PostgreSQL-checkpointed durable workflow with native HITL `interrupt()`."""
+    graph = create_workflow(include_hitl_gate=include_hitl_gate, node_overrides=node_overrides)
+    return graph.compile(checkpointer=checkpointer)
 
 
 workflow_graph = create_workflow()

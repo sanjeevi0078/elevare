@@ -1,24 +1,57 @@
 """
-Autonomous Agent API (JWT-Authenticated & Tenant-Scoped)
-Exposes the multi-agent workflow via FastAPI with SSE streaming support.
+Autonomous Agent API (JWT-Authenticated, Durable Execution & Persistent HITL)
+=============================================================================
+Exposes:
+- Legacy synchronous/SSE endpoints (`/invoke`, `/invoke/stream`, `/invoke-simple`)
+- Durable Redis Streams async runs (`POST /runs`, `GET /runs/{run_id}`,
+  reconnect-safe `GET /runs/{run_id}/stream` supporting `Last-Event-ID` & `after_event_id`)
+- Persistent HITL approval endpoints (`GET /approvals`, `POST /approvals/{approval_id}/decision`)
+  with atomic single-decision transitions and native LangGraph `Command(resume=...)`
+- Delimiter-safe tenant thread scoping (`scope_thread_id` rejects `:` in `conversation_id`).
 """
 
 from __future__ import annotations
 
 import json
 import logging
-from typing import AsyncGenerator
+import uuid
+from datetime import datetime, timezone
+from typing import Any, AsyncGenerator, Dict, List, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+import redis
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 from sse_starlette.sse import EventSourceResponse
 
-from exceptions import BusinessLogicError, ElevareException, ExternalServiceError
-from logger import logger
+from config import settings
+from db.database import get_sync_db
+from exceptions import (
+    BusinessLogicError,
+    ElevareException,
+    ExternalServiceError,
+    NotFoundError,
+    ValidationError as ElevareValidationError,
+)
+from models.durable_models import AgentRun, AgentRunEvent, ApprovalRequest
 from security import Principal, get_current_principal, scope_room_to_tenant
-from services.agent_workflow import app as workflow_app
+from services.agent_workflow import app as workflow_app, create_durable_workflow
+from services.approval_service import ApprovalService
+from services.checkpointer import (
+    assert_thread_belongs_to_tenant,
+    get_checkpointer_manager,
+    scope_thread_id,
+)
+from workers.agent_worker import (
+    append_run_event,
+    apply_graph_outcome,
+    enqueue_agent_run,
+    enqueue_resume_run,
+)
 
-# Tenant-scoped in-memory buffer for Sprint 1 (migrated to PostgreSQL in Sprint 3)
+# Legacy in-memory fallback retained only for stateless `/invoke` compatibility
 CONVERSATIONS: dict[str, dict] = {}
 
 logger = logging.getLogger(__name__)
@@ -26,9 +59,15 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/agent", tags=["Autonomous Agent"])
 
 
+def get_redis():
+    """Return Redis client for durable job stream enqueueing."""
+    return redis.from_url(settings.REDIS_URL, decode_responses=True)
+
+
 # ============================================================================
-# REQUEST/RESPONSE MODELS
+# REQUEST/RESPONSE MODELS (Strict Pydantic v2 with extra="forbid")
 # ============================================================================
+
 
 class AgentInvokeRequest(BaseModel):
     """Request model for invoking the autonomous agent workflow."""
@@ -60,6 +99,29 @@ class AgentInvokeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class AgentRunCreateRequest(BaseModel):
+    """Request model for enqueueing a durable async agent run via Redis Streams."""
+
+    raw_idea: str = Field(..., min_length=10, max_length=5000)
+    conversation_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
+    team_id: str = Field(default="default", min_length=1, max_length=128)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ApprovalDecisionRequest(BaseModel):
+    """Strict HITL decision schema rejecting unexpected fields."""
+
+    decision: Literal["approve", "reject"]
+    reason: Optional[str] = Field(default=None, max_length=500)
+    async_resume: bool = Field(
+        default=False,
+        description="When true, enqueue resume onto Redis Streams worker instead of resuming inline.",
+    )
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class AgentStatusResponse(BaseModel):
     """Response model for agent status."""
 
@@ -69,7 +131,25 @@ class AgentStatusResponse(BaseModel):
 
 
 def _scoped_conversation_key(tenant_id: str, conversation_id: str) -> str:
-    return f"{tenant_id}:{conversation_id}"
+    return scope_thread_id(tenant_id, conversation_id)
+
+
+def _serialize_approval(approval: ApprovalRequest) -> Dict[str, Any]:
+    return {
+        "id": approval.id,
+        "tenant_id": approval.tenant_id,
+        "thread_id": approval.thread_id,
+        "run_id": approval.run_id,
+        "tool_name": approval.tool_name,
+        "sanitized_args": approval.sanitized_args,
+        "idempotency_key": approval.idempotency_key,
+        "status": approval.status,
+        "decision_reason": approval.decision_reason,
+        "requested_by": approval.requested_by,
+        "decided_by": approval.decided_by,
+        "created_at": approval.created_at.isoformat() if approval.created_at else None,
+        "decided_at": approval.decided_at.isoformat() if approval.decided_at else None,
+    }
 
 
 def _build_initial_state(
@@ -84,6 +164,7 @@ def _build_initial_state(
         "tenant_id": tenant_id,
         "actor_id": actor_id,
         "team_id": scoped_team_id,
+        "hitl_enabled": False,
         "messages": [],
         "validation_profile": {},
         "dimensions": {},
@@ -96,13 +177,314 @@ def _build_initial_state(
         "funding_report": "",
         "legal_report": "",
         "final_report": "",
+        "approval_outcome": {},
         "next_action": "start",
     }
 
 
 # ============================================================================
-# ENDPOINTS
+# DURABLE EXECUTION & HITL ENDPOINTS (SPRINT 3)
 # ============================================================================
+
+
+@router.post("/runs", status_code=status.HTTP_202_ACCEPTED)
+async def create_durable_agent_run(
+    request: AgentRunCreateRequest,
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_sync_db),
+):
+    """Create a durable PostgreSQL `AgentRun` and enqueue execution onto Redis Streams."""
+    conversation_id = request.conversation_id or f"conv-{uuid.uuid4().hex[:12]}"
+    thread_id = scope_thread_id(principal.tenant_id, conversation_id)
+    scoped_team = scope_room_to_tenant(principal.tenant_id, request.team_id)
+
+    run = AgentRun(
+        id=str(uuid.uuid4()),
+        tenant_id=principal.tenant_id,
+        user_id=principal.user_id,
+        conversation_id=conversation_id,
+        thread_id=thread_id,
+        team_id=scoped_team,
+        raw_idea=request.raw_idea,
+        status="QUEUED",
+        current_node="queued",
+    )
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+
+    append_run_event(
+        db,
+        run_id=run.id,
+        tenant_id=principal.tenant_id,
+        event_type="run_queued",
+        node_name="queued",
+        payload={
+            "conversation_id": run.conversation_id,
+            "thread_id": run.thread_id,
+            "status": run.status,
+        },
+    )
+
+    stream_msg_id = enqueue_agent_run(
+        get_redis(),
+        run_id=run.id,
+        tenant_id=principal.tenant_id,
+        thread_id=run.thread_id,
+        user_id=principal.user_id,
+    )
+
+    return {
+        "run_id": run.id,
+        "status": run.status,
+        "tenant_id": run.tenant_id,
+        "conversation_id": run.conversation_id,
+        "thread_id": run.thread_id,
+        "stream_message_id": stream_msg_id,
+    }
+
+
+@router.get("/runs/{run_id}")
+async def get_durable_agent_run(
+    run_id: str,
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_sync_db),
+):
+    """Fetch durable run state and any associated HITL approval requests (tenant-isolated)."""
+    run = db.scalar(
+        select(AgentRun).where(
+            AgentRun.id == run_id,
+            AgentRun.tenant_id == principal.tenant_id,
+        )
+    )
+    if run is None:
+        raise NotFoundError(
+            message="Agent run not found",
+            resource_type="agent_run",
+            resource_id=run_id,
+        )
+
+    approvals = list(
+        db.scalars(
+            select(ApprovalRequest)
+            .where(
+                ApprovalRequest.run_id == run.id,
+                ApprovalRequest.tenant_id == principal.tenant_id,
+            )
+            .order_by(ApprovalRequest.created_at.asc())
+        ).all()
+    )
+
+    return {
+        "run_id": run.id,
+        "tenant_id": run.tenant_id,
+        "user_id": run.user_id,
+        "conversation_id": run.conversation_id,
+        "thread_id": run.thread_id,
+        "status": run.status,
+        "current_node": run.current_node,
+        "retry_count": run.retry_count,
+        "result_payload": run.result_payload,
+        "error_message": run.error_message,
+        "created_at": run.created_at.isoformat() if run.created_at else None,
+        "updated_at": run.updated_at.isoformat() if run.updated_at else None,
+        "completed_at": run.completed_at.isoformat() if run.completed_at else None,
+        "approvals": [_serialize_approval(a) for a in approvals],
+    }
+
+
+@router.get("/runs/{run_id}/stream")
+async def stream_durable_agent_run(
+    run_id: str,
+    after_event_id: Optional[int] = Query(default=None, ge=0),
+    last_event_id: Optional[str] = Header(default=None, alias="Last-Event-ID"),
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_sync_db),
+):
+    """Reconnect-safe SSE endpoint replaying only unseen events (`Last-Event-ID` / `after_event_id`)."""
+    run = db.scalar(
+        select(AgentRun).where(
+            AgentRun.id == run_id,
+            AgentRun.tenant_id == principal.tenant_id,
+        )
+    )
+    if run is None:
+        raise NotFoundError(
+            message="Agent run not found",
+            resource_type="agent_run",
+            resource_id=run_id,
+        )
+
+    cursor = 0
+    if after_event_id is not None:
+        cursor = after_event_id
+    elif last_event_id is not None and last_event_id.strip() != "":
+        try:
+            cursor = int(last_event_id.strip())
+            if cursor < 0:
+                raise ValueError("negative cursor")
+        except ValueError:
+            raise ElevareValidationError(
+                message="Invalid Last-Event-ID header; expected non-negative integer"
+            )
+
+    events = list(
+        db.scalars(
+            select(AgentRunEvent)
+            .where(
+                AgentRunEvent.run_id == run.id,
+                AgentRunEvent.tenant_id == principal.tenant_id,
+                AgentRunEvent.id > cursor,
+            )
+            .order_by(AgentRunEvent.id.asc())
+        ).all()
+    )
+
+    serialized_frames: List[Dict[str, str]] = [
+        {
+            "id": str(ev.id),
+            "event": ev.event_type,
+            "data": json.dumps(
+                {
+                    "id": ev.id,
+                    "run_id": ev.run_id,
+                    "event_type": ev.event_type,
+                    "node_name": ev.node_name,
+                    "payload": ev.payload,
+                    "created_at": ev.created_at.isoformat() if ev.created_at else None,
+                }
+            ),
+        }
+        for ev in events
+    ]
+
+    async def _event_gen() -> AsyncGenerator[dict, None]:
+        for frame in serialized_frames:
+            yield frame
+
+    return EventSourceResponse(_event_gen(), media_type="text/event-stream")
+
+
+@router.get("/approvals")
+async def list_pending_approvals(
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    limit: int = Query(default=50, ge=1, le=200),
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_sync_db),
+):
+    """List HITL approval requests strictly inside the caller's tenant workspace."""
+    rows = ApprovalService.list_for_tenant(
+        db,
+        tenant_id=principal.tenant_id,
+        status=status_filter,
+        limit=limit,
+    )
+    return {"approvals": [_serialize_approval(r) for r in rows]}
+
+
+@router.post("/approvals/{approval_id}/decision")
+async def decide_approval_request(
+    approval_id: str,
+    request: ApprovalDecisionRequest,
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_sync_db),
+):
+    """Atomically approve or reject a paused HITL tool call and resume LangGraph via Command(resume=...)."""
+    approval = ApprovalService.record_decision(
+        db,
+        approval_id=approval_id,
+        tenant_id=principal.tenant_id,
+        decided_by=principal.user_id,
+        decision=request.decision,
+        reason=request.reason,
+    )
+    assert_thread_belongs_to_tenant(principal.tenant_id, approval.thread_id)
+
+    run = db.scalar(
+        select(AgentRun).where(
+            AgentRun.id == approval.run_id,
+            AgentRun.tenant_id == principal.tenant_id,
+        )
+    )
+    if run is None:
+        raise NotFoundError(
+            message="Associated agent run not found",
+            resource_type="agent_run",
+            resource_id=approval.run_id,
+        )
+
+    append_run_event(
+        db,
+        run_id=run.id,
+        tenant_id=principal.tenant_id,
+        event_type="approval_decided",
+        node_name="dispatch_notifications",
+        payload={
+            "approval_id": approval.id,
+            "decision": request.decision,
+            "status": approval.status,
+            "decided_by": principal.user_id,
+            "reason": request.reason,
+        },
+    )
+
+    if request.async_resume:
+        run.status = "QUEUED"
+        run.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        msg_id = enqueue_resume_run(
+            get_redis(),
+            run_id=run.id,
+            tenant_id=principal.tenant_id,
+            thread_id=approval.thread_id,
+            user_id=run.user_id,
+            approval_id=approval.id,
+            decision=request.decision,
+            decided_by=principal.user_id,
+            reason=request.reason,
+        )
+        return {
+            "approval": _serialize_approval(approval),
+            "run_id": run.id,
+            "run_status": run.status,
+            "resume_mode": "async_stream",
+            "stream_message_id": msg_id,
+        }
+
+    # Inline resume directly via PostgreSQL AsyncPostgresSaver + Command(resume=...)
+    cp_mgr = get_checkpointer_manager()
+    saver = await cp_mgr.open()
+    durable_graph = create_durable_workflow(saver, include_hitl_gate=True)
+
+    run.status = "RUNNING"
+    run.updated_at = datetime.now(timezone.utc)
+    db.commit()
+
+    resume_payload = {
+        "approved": request.decision == "approve",
+        "approval_id": approval.id,
+        "decided_by": principal.user_id,
+        "reason": request.reason,
+    }
+    result = await durable_graph.ainvoke(
+        Command(resume=resume_payload),
+        config={"configurable": {"thread_id": approval.thread_id}},
+    )
+    final_status, _ = apply_graph_outcome(db, run=run, result=result)
+
+    return {
+        "approval": _serialize_approval(approval),
+        "run_id": run.id,
+        "run_status": final_status,
+        "resume_mode": "inline",
+        "result_payload": run.result_payload,
+    }
+
+
+# ============================================================================
+# LEGACY / INTERACTIVE ENDPOINTS (TENANT-SCOPED & DELIMITER-SAFE)
+# ============================================================================
+
 
 @router.get("/status", response_model=AgentStatusResponse)
 async def get_agent_status(
@@ -118,8 +500,9 @@ async def get_agent_status(
             "funding_analysis_agent",
             "legal_compliance_agent",
             "recommendation_agent",
+            "hitl_notification_gate",
         ],
-        version="2.1.0-sprint1",
+        version="3.0.0-sprint3",
     )
 
 
@@ -233,10 +616,6 @@ async def invoke_agent_workflow_stream(
         )
 
 
-# ============================================================================
-# HELPER FUNCTIONS
-# ============================================================================
-
 async def stream_workflow_events(
     initial_state: dict, config: dict
 ) -> AsyncGenerator[dict, None]:
@@ -295,9 +674,25 @@ async def execute_workflow(initial_state: dict, config: dict) -> dict:
 async def get_conversation(
     conversation_id: str,
     principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_sync_db),
 ):
-    """Return conversation history strictly inside the caller's tenant namespace."""
+    """Return conversation history strictly inside the caller's tenant namespace (durable Postgres first)."""
     scoped_conv = _scoped_conversation_key(principal.tenant_id, conversation_id)
+
+    durable_run = db.scalar(
+        select(AgentRun)
+        .where(
+            AgentRun.tenant_id == principal.tenant_id,
+            AgentRun.thread_id == scoped_conv,
+        )
+        .order_by(AgentRun.created_at.desc())
+        .limit(1)
+    )
+    if durable_run is not None and isinstance(durable_run.result_payload, dict):
+        msgs = durable_run.result_payload.get("messages") or []
+        if msgs:
+            return {"messages": msgs, "run_id": durable_run.id, "status": durable_run.status}
+
     payload = CONVERSATIONS.get(scoped_conv)
     if not payload:
         return {"messages": []}
@@ -309,7 +704,7 @@ async def invoke_simple(
     request: AgentInvokeRequest,
     principal: Principal = Depends(get_current_principal),
 ):
-    """Simplified endpoint returning just the final report (fixes missing `config` arg bug)."""
+    """Simplified endpoint returning just the final report."""
     try:
         scoped_team = scope_room_to_tenant(principal.tenant_id, request.team_id)
         scoped_conv = _scoped_conversation_key(principal.tenant_id, request.conversation_id)

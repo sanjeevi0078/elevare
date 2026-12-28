@@ -12,6 +12,12 @@ from sqlalchemy import engine_from_config, pool
 from db.database import Base, SYNC_DATABASE_URL
 
 # Import all SQLAlchemy models so Alembic autogenerate detects them
+from models.durable_models import (  # noqa: F401
+    AgentRun,
+    AgentRunEvent,
+    ApprovalRequest,
+    IdempotencyRecord,
+)
 from models.user_models import Skill, Tenant, User  # noqa: F401
 
 config = context.config

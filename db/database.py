@@ -69,12 +69,19 @@ def build_database_urls(raw_url: str) -> Tuple[str, str]:
     return async_url, sync_url
 
 
+def build_psycopg_conninfo(raw_url: str) -> str:
+    """Normalize a PostgreSQL URL into a plain `postgresql://...` conninfo for psycopg v3."""
+    _, sync_url = build_database_urls(raw_url)
+    return sync_url.replace("postgresql+psycopg2://", "postgresql://", 1)
+
+
 # =============================================================================
 # DATABASE URL CONFIGURATION
 # =============================================================================
 
 _raw_database_url = os.getenv("DATABASE_URL", DEFAULT_POSTGRES_URL)
 DATABASE_URL, SYNC_DATABASE_URL = build_database_urls(_raw_database_url)
+PSYCOPG_DATABASE_URL = build_psycopg_conninfo(_raw_database_url)
 
 _redacted_target = DATABASE_URL.split("@")[-1] if "@" in DATABASE_URL else "configured"
 logger.info(f"🐘 Using PostgreSQL: {_redacted_target}")

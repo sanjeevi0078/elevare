@@ -61,7 +61,14 @@ async def lifespan(app: FastAPI):
     # Verify PostgreSQL connectivity (Alembic owns schema migrations in production)
     from sqlalchemy import text
     from db.database import Base, engine
+    from models.durable_models import (  # noqa: F401
+        AgentRun,
+        AgentRunEvent,
+        ApprovalRequest,
+        IdempotencyRecord,
+    )
     from models.user_models import Skill, Tenant, User  # noqa: F401
+    from services.checkpointer import get_checkpointer_manager
 
     try:
         with engine.connect() as conn:
@@ -72,6 +79,14 @@ async def lifespan(app: FastAPI):
         logger.info("✅ PostgreSQL database verified successfully")
     except Exception as e:
         logger.error(f"❌ PostgreSQL verification failed: {e}", exc_info=True)
+        if settings.is_production:
+            raise
+
+    # Initialize advisory-locked PostgreSQL LangGraph AsyncPostgresSaver checkpointer
+    try:
+        await get_checkpointer_manager().open()
+    except Exception as e:
+        logger.warning(f"⚠️ AsyncPostgresSaver checkpointer initialization failed: {e}")
         if settings.is_production:
             raise
 
@@ -100,6 +115,11 @@ async def lifespan(app: FastAPI):
     
     # SHUTDOWN
     logger.info(f"🛑 Shutting down {settings.APP_NAME}")
+    try:
+        await get_checkpointer_manager().close()
+    except Exception as e:
+        logger.warning(f"Error closing AsyncPostgresSaver pool: {e}")
+
     get_telemetry().shutdown()
     
     # Cleanup Redis

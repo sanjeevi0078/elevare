@@ -12,11 +12,12 @@ import json
 import os
 import time
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 import httpx
 from langchain.tools import tool
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
+from sqlalchemy.orm import Session
 
 from contracts.tools import (
     ChunkCitation,
@@ -40,6 +41,7 @@ from contracts.tools import (
 from exceptions import BudgetExceededError, ModelGatewayUnavailableError
 from observability.telemetry import tool_span
 from services.collaboration_manager import manager as ws_manager
+from services.idempotency import IdempotencyLedger
 from services.market_profiling_service import MarketProfilingService
 from services.model_gateway import ModelTier, get_model_gateway
 
@@ -48,6 +50,81 @@ API_BASE_URL = os.getenv("ELEVARE_API_BASE_URL", "http://127.0.0.1:8000")
 
 def _elapsed_ms(started: float) -> float:
     return round((time.perf_counter() - started) * 1000.0, 2)
+
+
+async def execute_idempotent_tool(
+    db: Session,
+    *,
+    tenant_id: str,
+    idempotency_key: str,
+    tool_name: str,
+    args: Dict[str, Any],
+    executor_coro_factory: Callable[[], Awaitable[Any]],
+    ledger: Optional[IdempotencyLedger] = None,
+) -> Dict[str, Any]:
+    """Execute a mutating tool at-most-once guarded by PostgreSQL `IdempotencyLedger`.
+
+    - Acquires `(tenant_id, idempotency_key)` atomically via INSERT ... ON CONFLICT DO NOTHING
+      (and atomic single-SQL reclamation for expired, FAILED, or stale IN_PROGRESS leases).
+    - If already COMPLETED with matching `request_hash`, returns the cached `ToolResult` dict
+      WITHOUT invoking `executor_coro_factory`.
+    - If `request_hash` differs or an active lease is IN_PROGRESS, propagates 409 `ConflictError`.
+    """
+    active_ledger = ledger or IdempotencyLedger()
+    outcome = active_ledger.acquire(
+        db,
+        tenant_id=tenant_id,
+        idempotency_key=idempotency_key,
+        tool_name=tool_name,
+        args=args,
+    )
+    if not outcome.acquired:
+        return outcome.cached_response or {
+            "ok": True,
+            "tool_name": tool_name,
+            "idempotency_key": idempotency_key,
+            "replayed": True,
+        }
+
+    try:
+        raw = await executor_coro_factory()
+        if isinstance(raw, str):
+            parsed: Dict[str, Any] = json.loads(raw)
+        elif isinstance(raw, BaseModel):
+            parsed = raw.model_dump(mode="json")
+        elif isinstance(raw, dict):
+            parsed = raw
+        else:
+            parsed = {"ok": True, "tool_name": tool_name, "data": raw}
+
+        if isinstance(parsed, dict) and parsed.get("ok") is False:
+            active_ledger.mark_failed(
+                db,
+                tenant_id=tenant_id,
+                idempotency_key=idempotency_key,
+                error_payload=parsed,
+            )
+            return parsed
+
+        active_ledger.mark_completed(
+            db,
+            tenant_id=tenant_id,
+            idempotency_key=idempotency_key,
+            response_payload=parsed,
+        )
+        return parsed
+    except Exception as exc:
+        active_ledger.mark_failed(
+            db,
+            tenant_id=tenant_id,
+            idempotency_key=idempotency_key,
+            error_payload={
+                "ok": False,
+                "tool_name": tool_name,
+                "error_summary": str(exc)[:500],
+            },
+        )
+        raise
 
 
 @tool
@@ -457,7 +534,8 @@ async def send_team_notification(
 ) -> str:
     """
     Sends a real-time notification into a tenant-scoped collaboration room via WebSocket.
-    Tier 2 EXTERNAL_MUTATING tool (requires idempotency_key; gated by HITL in Sprint 5).
+    Tier 2 EXTERNAL_MUTATING tool (requires idempotency_key; gated by native LangGraph
+    interrupt() HITL + PostgreSQL IdempotencyLedger).
     """
     started = time.perf_counter()
     with tool_span("send_team_notification"):
