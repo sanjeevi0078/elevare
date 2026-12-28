@@ -523,42 +523,42 @@ def connect_invite(
 @router.post("/outreach-draft", response_model=OutreachDraftResponse)
 def outreach_draft(
     req: OutreachDraftRequest,
-    _principal: Principal = Depends(get_current_principal),
+    principal: Principal = Depends(get_current_principal),
 ) -> OutreachDraftResponse:
-    """Generate a short (<=240 chars) personalized outreach draft."""
-    import os
-    from groq import Groq
+    """Generate a short (<=240 chars) personalized outreach draft via ModelGateway (Tier 1)."""
+    from contracts.tools import OutreachDraftPayload
+    from exceptions import BudgetExceededError, ModelGatewayUnavailableError
+    from services.model_gateway import ModelTier, get_model_gateway
 
-    api_key = os.getenv("GROQ_API_KEY")
     fallback = (
-        f"Hi {req.profile_name.split()[0]}, your {req.profile_role.lower()} background aligns with our {req.user_role.lower()} driven approach to '{req.user_idea[:50]}'. Open to a quick chat?"
+        f"Hi {req.profile_name.split()[0]}, your {req.profile_role.lower()} background aligns with our "
+        f"{req.user_role.lower()} approach to '{req.user_idea[:50]}'. Open to a quick chat?"
     )[:240]
-    if not api_key:
-        return OutreachDraftResponse(draft_message=fallback)
-    prompt = f"""
-Craft a concise (<240 chars) friendly founder outreach message.
-From role: {req.user_role}
-To role: {req.profile_role}
-Target person: {req.profile_name}
-Idea context: {req.user_idea}
-Profile bio: {req.profile_bio}
-Tone: Warm, credible, not salesy. Avoid hype words. Include a subtle compliment referencing bio.
-Return ONLY the message text, no quotes.
-""".strip()
+
+    system_prompt = (
+        "Craft a concise (<240 chars) warm, credible founder outreach message referencing the recipient's bio. "
+        "Avoid salesy hype."
+    )
+    user_prompt = (
+        f"From role: {req.user_role}\nTo role: {req.profile_role}\nTarget person: {req.profile_name}\n"
+        f"Idea context: {req.user_idea}\nProfile bio: {req.profile_bio or 'Not provided'}"
+    )
     try:
-        client = Groq(api_key=api_key)
-        completion = client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.4,
-            max_tokens=120,
+        gw = get_model_gateway()
+        res = gw.generate_structured_sync(
+            task_name="outreach_draft",
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            schema_model=OutreachDraftPayload,
+            tier=ModelTier.TIER1,
+            tenant_id=principal.tenant_id,
+            max_tokens=256,
         )
-        msg = completion.choices[0].message.content.strip()
-        if len(msg) > 240:
-            msg = msg[:237] + "..."
-        usage = getattr(completion, "usage", None)
-        tokens_used = getattr(usage, "total_tokens", None) if usage else None
-        return OutreachDraftResponse(draft_message=msg, tokens_used=tokens_used)
-    except Exception as e:
-        logger.warning(f"Outreach draft fallback due to error: {e}")
+        msg = res.parsed.draft_message.strip()[:240]
+        return OutreachDraftResponse(
+            draft_message=msg,
+            tokens_used=res.prompt_tokens + res.completion_tokens,
+        )
+    except (ModelGatewayUnavailableError, BudgetExceededError, Exception) as exc:
+        logger.warning(f"Outreach draft degraded to template fallback: {exc}")
         return OutreachDraftResponse(draft_message=fallback)

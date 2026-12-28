@@ -32,6 +32,8 @@ htmlcov/
 .DS_Store
 Thumbs.db
 
-# Runtime logs
+# Runtime logs & local trajectory captures
 *.log
 logs/
+data/*.jsonl
+data/*.jsonl.meta.jsonl

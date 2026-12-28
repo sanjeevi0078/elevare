@@ -1,11 +1,10 @@
-# Enterprise Configuration Management
-# This file contains all environment-specific configuration
+# Enterprise Configuration Management (PostgreSQL-Only + Air-Gapped Local LLM Gateway)
 
-import os
 from enum import Enum
-from typing import Optional, Union
-from pydantic_settings import BaseSettings
-from pydantic import Field, field_validator, model_validator, ValidationInfo
+from typing import Literal, Optional, Union
+
+from pydantic import Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Environment(str, Enum):
@@ -16,19 +15,23 @@ class Environment(str, Enum):
 
 
 class Settings(BaseSettings):
-    """
-    Application settings with environment-based configuration.
-    All settings can be overridden via environment variables.
-    """
-    
+    """Application settings with strict PostgreSQL & air-gapped local LLM defaults."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=True,
+        extra="ignore",
+    )
+
     # ==========================================
     # ENVIRONMENT & APP SETTINGS
     # ==========================================
     ENVIRONMENT: Environment = Field(default=Environment.DEVELOPMENT)
     APP_NAME: str = Field(default="Elevare")
-    APP_VERSION: str = Field(default="1.0.0")
+    APP_VERSION: str = Field(default="2.0.0")
     DEBUG: bool = Field(default=False)
-    
+
     # ==========================================
     # SERVER CONFIGURATION
     # ==========================================
@@ -36,7 +39,7 @@ class Settings(BaseSettings):
     PORT: int = Field(default=8000)
     RELOAD: bool = Field(default=False)
     WORKERS: int = Field(default=1)
-    
+
     # ==========================================
     # DATABASE CONFIGURATION (PostgreSQL Only)
     # ==========================================
@@ -48,7 +51,7 @@ class Settings(BaseSettings):
     DATABASE_MAX_OVERFLOW: int = Field(default=20)
     DATABASE_POOL_TIMEOUT: int = Field(default=30)
     DATABASE_POOL_RECYCLE: int = Field(default=3600)
-    
+
     # ==========================================
     # REDIS CONFIGURATION
     # ==========================================
@@ -57,7 +60,7 @@ class Settings(BaseSettings):
     REDIS_MAX_CONNECTIONS: int = Field(default=10)
     REDIS_SOCKET_TIMEOUT: int = Field(default=5)
     REDIS_SOCKET_CONNECT_TIMEOUT: int = Field(default=5)
-    
+
     # ==========================================
     # SECURITY & AUTHENTICATION
     # ==========================================
@@ -68,37 +71,64 @@ class Settings(BaseSettings):
     JWT_AUDIENCE: str = Field(default="elevare-api")
     ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=30)
     REFRESH_TOKEN_EXPIRE_DAYS: int = Field(default=7)
-    
-    # Password hashing
     BCRYPT_ROUNDS: int = Field(default=12)
-    
+
     # CORS settings
-    CORS_ORIGINS: Union[str, list[str]] = Field(default=["http://localhost:3000", "http://localhost:8000"])
+    CORS_ORIGINS: Union[str, list[str]] = Field(
+        default=["http://localhost:3000", "http://localhost:8000"]
+    )
     CORS_CREDENTIALS: bool = Field(default=True)
     CORS_METHODS: list[str] = Field(default=["*"])
     CORS_HEADERS: list[str] = Field(default=["*"])
-    
+
     # ==========================================
-    # API KEYS & EXTERNAL SERVICES
+    # MODEL GATEWAY (ZERO-KEY AIR-GAPPED LOCAL / TAILSCALE MLX + MOCK MODE)
     # ==========================================
-    # Groq API
-    GROQ_API_KEY: str = Field(default="")
-    GROQ_MODEL: str = Field(default="llama-3.3-70b-versatile")
-    GROQ_MAX_RETRIES: int = Field(default=3)
-    GROQ_TIMEOUT: int = Field(default=60)
-    
-    # GitHub API (for cofounder matching)
+    LLM_PROVIDER: Literal["mock", "openai_compatible"] = Field(default="mock")
+    LLM_BASE_URL: str = Field(default="http://127.0.0.1:8080/v1")
+    TIER2_BASE_URL: Optional[str] = Field(default=None)
+    LLM_API_KEY: str = Field(default="")
+    ALLOW_REMOTE_PUBLIC_LLM: bool = Field(default=False)
+    SEND_RESPONSE_FORMAT: bool = Field(default=True)
+
+    # Model Registry (swappable to fine-tuned QLoRA/GRPO SLM adapter)
+    TIER1_MODEL: str = Field(default="mlx-community/Qwen3-4B-Instruct")
+    TIER2_MODEL: str = Field(default="mlx-community/Qwen3-8B")
+    CUSTOM_SLM_ADAPTER: Optional[str] = Field(default=None)
+
+    # Per-tier decoding & timeout controls (never rely on mlx_lm.server 512 default)
+    TIER1_TEMPERATURE: float = Field(default=0.0, ge=0.0, le=2.0)
+    TIER2_TEMPERATURE: float = Field(default=0.2, ge=0.0, le=2.0)
+    TIER1_MAX_TOKENS: int = Field(default=1536, ge=64, le=16384)
+    TIER2_MAX_TOKENS: int = Field(default=3072, ge=64, le=32768)
+    TIER1_ENABLE_THINKING: bool = Field(default=False)
+    TIER2_ENABLE_THINKING: bool = Field(default=True)
+    TIER1_TIMEOUT_SECONDS: float = Field(default=30.0, gt=0.0, le=300.0)
+    TIER2_TIMEOUT_SECONDS: float = Field(default=60.0, gt=0.0, le=600.0)
+
+    # Hard FinOps & Loop Circuit Breakers
+    RUN_MAX_STEPS: int = Field(default=12, ge=1, le=100)
+    RUN_MAX_TOKENS: int = Field(default=24000, ge=256, le=500000)
+    RUN_MAX_WALL_TIME_SECONDS: float = Field(default=90.0, gt=0.0, le=600.0)
+    LLM_CIRCUIT_BREAKER_THRESHOLD: int = Field(default=5, ge=1, le=50)
+    LLM_CIRCUIT_BREAKER_COOLDOWN_SECONDS: float = Field(default=30.0, gt=0.0, le=600.0)
+
+    # Optional PII-scrubbed Qwen3 chat JSONL trajectory capture for mlx_lm.lora fine-tuning
+    TRAJECTORY_CAPTURE_PATH: Optional[str] = Field(default=None)
+
+    # Stage 1 Matching Embedding Mode (lexical = true 0-GB air-gapped TF-IDF + Jaccard)
+    EMBEDDING_MODE: Literal["lexical", "sentence_transformers"] = Field(default="lexical")
+
+    # ==========================================
+    # OPTIONAL EXTERNAL INTEGRATIONS
+    # ==========================================
     GITHUB_API_TOKEN: Optional[str] = Field(default=None)
     GITHUB_API_URL: str = Field(default="https://api.github.com")
     GITHUB_RATE_LIMIT_PER_HOUR: int = Field(default=5000)
-    
-    # SERP API (for market analysis)
     SERP_API_KEY: Optional[str] = Field(default=None)
-    
-    # AngelList/Wellfound API
     ANGELLIST_API_KEY: Optional[str] = Field(default=None)
-    
-    # Email service (SendGrid/SES/SMTP)
+
+    # Email service (SMTP / SendGrid)
     EMAIL_ENABLED: bool = Field(default=False)
     EMAIL_FROM: str = Field(default="noreply@elevare.com")
     SMTP_HOST: Optional[str] = Field(default=None)
@@ -106,77 +136,67 @@ class Settings(BaseSettings):
     SMTP_USER: Optional[str] = Field(default=None)
     SMTP_PASSWORD: Optional[str] = Field(default=None)
     SENDGRID_API_KEY: Optional[str] = Field(default=None)
-    
+
     # ==========================================
-    # RATE LIMITING
+    # RATE LIMITING & CACHING
     # ==========================================
     RATE_LIMIT_ENABLED: bool = Field(default=True)
     RATE_LIMIT_PER_MINUTE: int = Field(default=60)
     RATE_LIMIT_PER_HOUR: int = Field(default=1000)
-    
-    # ==========================================
-    # CACHING
-    # ==========================================
     CACHE_ENABLED: bool = Field(default=True)
-    CACHE_TTL_SECONDS: int = Field(default=300)  # 5 minutes default
+    CACHE_TTL_SECONDS: int = Field(default=300)
     CACHE_MAX_SIZE: int = Field(default=1000)
-    
+
     # ==========================================
-    # LOGGING
+    # LOGGING & OBSERVABILITY (OpenTelemetry + Arize Phoenix + Prometheus)
     # ==========================================
     LOG_LEVEL: str = Field(default="INFO")
-    LOG_FORMAT: str = Field(default="json")  # json or text
+    LOG_FORMAT: str = Field(default="json")
     LOG_FILE: Optional[str] = Field(default=None)
     LOG_ROTATION: str = Field(default="100 MB")
     LOG_RETENTION: str = Field(default="30 days")
-    
-    # ==========================================
-    # MONITORING & OBSERVABILITY
-    # ==========================================
+
+    OTEL_SERVICE_NAME: str = Field(default="elevare-backend")
+    OTEL_EXPORTER_OTLP_ENDPOINT: Optional[str] = Field(default=None)
+
     SENTRY_DSN: Optional[str] = Field(default=None)
     SENTRY_ENVIRONMENT: Optional[str] = Field(default=None)
     SENTRY_TRACES_SAMPLE_RATE: float = Field(default=0.1)
-    
-    # Prometheus metrics
+
     METRICS_ENABLED: bool = Field(default=True)
+    METRICS_REQUIRE_AUTH: bool = Field(default=True)
     METRICS_PORT: int = Field(default=9090)
-    
+
     # ==========================================
     # FILE STORAGE
     # ==========================================
     UPLOAD_MAX_SIZE_MB: int = Field(default=10)
-    UPLOAD_ALLOWED_EXTENSIONS: list[str] = Field(default=[".jpg", ".jpeg", ".png", ".pdf", ".doc", ".docx"])
-    STORAGE_TYPE: str = Field(default="local")  # local, s3, gcs
+    UPLOAD_ALLOWED_EXTENSIONS: list[str] = Field(
+        default=[".jpg", ".jpeg", ".png", ".pdf", ".doc", ".docx"]
+    )
+    STORAGE_TYPE: str = Field(default="local")
     S3_BUCKET: Optional[str] = Field(default=None)
     S3_REGION: Optional[str] = Field(default="us-east-1")
     AWS_ACCESS_KEY_ID: Optional[str] = Field(default=None)
     AWS_SECRET_ACCESS_KEY: Optional[str] = Field(default=None)
-    
+
     # ==========================================
-    # FEATURE FLAGS
+    # FEATURE FLAGS & BUSINESS LOGIC
     # ==========================================
     FEATURE_COFOUNDER_MATCHING: bool = Field(default=True)
     FEATURE_AI_MENTOR: bool = Field(default=True)
     FEATURE_COLLABORATION: bool = Field(default=True)
     FEATURE_DIMENSIONAL_ANALYSIS: bool = Field(default=True)
-    FEATURE_REAL_GITHUB_API: bool = Field(default=False)  # Toggle real vs mock
+    FEATURE_REAL_GITHUB_API: bool = Field(default=False)
     FEATURE_EMAIL_NOTIFICATIONS: bool = Field(default=False)
-    
-    # ==========================================
-    # BUSINESS LOGIC SETTINGS
-    # ==========================================
-    # Idea validation
+
     MIN_IDEA_LENGTH: int = Field(default=20)
     MAX_IDEA_LENGTH: int = Field(default=5000)
-    
-    # Cofounder matching
     COFOUNDER_MATCH_TOP_K: int = Field(default=10)
     COFOUNDER_MIN_MATCH_SCORE: float = Field(default=0.4)
-    
-    # Pagination
     DEFAULT_PAGE_SIZE: int = Field(default=20)
     MAX_PAGE_SIZE: int = Field(default=100)
-    
+
     # ==========================================
     # VALIDATORS
     # ==========================================
@@ -186,7 +206,7 @@ class Settings(BaseSettings):
         if isinstance(v, str):
             return Environment(v.lower())
         return v
-    
+
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
     def validate_cors_origins(cls, v):
@@ -207,7 +227,7 @@ class Settings(BaseSettings):
             )
         return v
 
-    @model_validator(mode='after')
+    @model_validator(mode="after")
     def validate_production_settings(self):
         if self.ENVIRONMENT == Environment.PRODUCTION:
             if "CHANGE_THIS" in self.SECRET_KEY or len(self.SECRET_KEY) < 32:
@@ -215,41 +235,36 @@ class Settings(BaseSettings):
             if "CHANGE_THIS" in self.JWT_SECRET_KEY or len(self.JWT_SECRET_KEY) < 32:
                 raise ValueError("JWT_SECRET_KEY must be a secure random key (>=32 chars) in production")
         return self
-    
+
     # ==========================================
     # COMPUTED PROPERTIES
     # ==========================================
     @property
     def is_production(self) -> bool:
         return self.ENVIRONMENT == Environment.PRODUCTION
-    
+
     @property
     def is_development(self) -> bool:
         return self.ENVIRONMENT == Environment.DEVELOPMENT
-    
+
     @property
     def is_testing(self) -> bool:
         return self.ENVIRONMENT == Environment.TESTING
-    
-    class Config:
-        env_file = ".env"
-        env_file_encoding = "utf-8"
-        case_sensitive = True
-        extra = "ignore"
+
+    @property
+    def effective_tier1_model(self) -> str:
+        return self.CUSTOM_SLM_ADAPTER or self.TIER1_MODEL
+
+    @property
+    def effective_tier2_base_url(self) -> str:
+        return self.TIER2_BASE_URL or self.LLM_BASE_URL
 
 
-# Global settings instance
 settings = Settings()
 
 
-# Environment-specific overrides
 def get_settings() -> Settings:
-    """
-    Dependency injection for FastAPI routes.
-    Allows easy testing with overridden settings.
-    """
     return settings
 
 
-# Export commonly used values
-__all__ = ["settings", "get_settings", "Environment"]
+__all__ = ["settings", "get_settings", "Environment", "Settings"]

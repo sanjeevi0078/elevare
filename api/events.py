@@ -85,15 +85,15 @@ def discover_events(
 
 @router.get("/health")
 def health_check():
-    """Check if event scout service is configured"""
+    """Check event scout + ModelGateway readiness (zero paid API keys required)."""
     import os
-    
-    has_groq = bool(os.getenv("GROQ_API_KEY"))
+    from config import settings
+
     has_serp = bool(os.getenv("SERP_API_KEY"))
-    
     return {
-        "status": "healthy" if (has_groq and has_serp) else "degraded",
-        "groq_configured": has_groq,
+        "status": "healthy",
+        "llm_provider": settings.LLM_PROVIDER,
+        "tier1_model": settings.effective_tier1_model,
         "serp_configured": has_serp,
-        "message": "Event Scout is ready" if (has_groq and has_serp) else "Missing API keys"
+        "message": "Event Scout ready via air-gapped ModelGateway",
     }

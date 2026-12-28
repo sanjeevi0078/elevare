@@ -107,16 +107,13 @@ async def ask_ai_mentor(
 
 @router.get("/status")
 async def get_mentor_status():
-    """
-    Get the status of the AI Mentor system.
-    
-    Returns:
-        System status and capabilities
-    """
+    """Get the status of the AI Mentor system."""
+    from config import settings
+
     return {
         "status": "operational",
-        "backend": "Groq (Llama 3.3 70B)",
-        "embeddings": "HuggingFace (all-MiniLM-L6-v2)",
+        "backend": f"{settings.LLM_PROVIDER} ({settings.effective_tier1_model})",
+        "embedding_mode": settings.EMBEDDING_MODE,
         "knowledge_base": {
             "documents": 5,
             "topics": [
@@ -124,16 +121,16 @@ async def get_mentor_status():
                 "Fundraising Strategies",
                 "Team Building",
                 "Legal Compliance",
-                "Go-to-Market Strategies"
-            ]
+                "Go-to-Market Strategies",
+            ],
         },
         "capabilities": [
             "Evidence-based startup guidance",
             "Domain-specific recommendations (Fintech, HealthTech, SaaS, etc.)",
             "Funding strategy advice",
             "Legal compliance checklists",
-            "Team building best practices"
-        ]
+            "Team building best practices",
+        ],
     }
 
 

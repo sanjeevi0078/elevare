@@ -198,14 +198,44 @@ class ExternalServiceError(ElevareException):
 
 
 class GroqAPIError(ExternalServiceError):
-    """Raised when Groq API fails."""
-    
+    """Legacy alias kept for backward compatibility."""
+
     def __init__(self, message: Optional[str] = None, original_error: Optional[Exception] = None):
         super().__init__(
-            service_name="Groq API",
+            service_name="Model Gateway",
             message=message,
-            original_error=original_error
+            original_error=original_error,
         )
+
+
+class ModelGatewayUnavailableError(ExternalServiceError):
+    """Raised when local/remote inference backends fail or circuit breaker is open (503)."""
+
+    def __init__(self, message: str = "Model gateway unavailable", details: Optional[Dict[str, Any]] = None):
+        ElevareException.__init__(
+            self,
+            message=message,
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            details={"service": "ModelGateway", **(details or {})},
+        )
+
+
+class BudgetExceededError(ElevareException):
+    """Raised when a workflow run exceeds its hard token, step, or wall-clock budget (503)."""
+
+    def __init__(self, message: str = "Run inference budget exceeded", details: Optional[Dict[str, Any]] = None):
+        super().__init__(
+            message=message,
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            details={"circuit_breaker_tripped": True, **(details or {})},
+        )
+
+
+class RemoteLLMDisallowedError(AuthorizationError):
+    """Raised when an LLM base URL targets a public internet host while ALLOW_REMOTE_PUBLIC_LLM=false."""
+
+    def __init__(self, message: str = "Remote public LLM endpoints are disabled by air-gap policy", details: Optional[Dict[str, Any]] = None):
+        super().__init__(message=message, details=details)
 
 
 class GitHubAPIError(ExternalServiceError):

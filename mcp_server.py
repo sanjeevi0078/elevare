@@ -201,19 +201,12 @@ async def main():
     print("🚀 Starting Elevare MCP Server", file=sys.stderr)
     print("="*60, file=sys.stderr)
     
-    # Verify environment
-    if not os.getenv("GROQ_API_KEY"):
-        print("⚠️  WARNING: GROQ_API_KEY not set!", file=sys.stderr)
-        print("   Tools requiring LLM reasoning will fail.", file=sys.stderr)
-        print("   Set it in .env or export GROQ_API_KEY=your-key", file=sys.stderr)
-    else:
-        print("✅ GROQ_API_KEY configured", file=sys.stderr)
-    
+    from config import settings
     print("\n📡 Server Status:", file=sys.stderr)
-    print(f"   Mode: stdio (Standard Input/Output)", file=sys.stderr)
+    print(f"   Mode: stdio (migrating to Streamable HTTP in Sprint 6)", file=sys.stderr)
     print(f"   Protocol: Model Context Protocol (MCP)", file=sys.stderr)
     print(f"   Tools: {len(ELEVARE_TOOLS)} agent tools exposed", file=sys.stderr)
-    print(f"   Backend: Groq Llama 3.3 70B + HuggingFace embeddings", file=sys.stderr)
+    print(f"   ModelGateway: provider={settings.LLM_PROVIDER}, tier1={settings.effective_tier1_model}", file=sys.stderr)
     
     print("\n🔌 Waiting for MCP client connection...", file=sys.stderr)
     print("   (Claude Desktop, ChatGPT, or other MCP clients)", file=sys.stderr)

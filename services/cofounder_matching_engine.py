@@ -1,346 +1,95 @@
 """
-Cofounder Matching Engine
-=========================
+2-Stage Hybrid Cofounder Matching Engine (Zero N+1 LLM Loop)
+============================================================
 
-AI-Powered matching engine that analyzes startup ideas and finds
-compatible cofounders based on synergy analysis, not just keyword matching.
+Stage 1 ($0, air-gapped, strictly tenant-scoped):
+  - Fetches active candidates strictly within `tenant_id` (excluding caller).
+  - Ranks candidates via `EMBEDDING_MODE`:
+      * `lexical` (default): deterministic TF-IDF cosine similarity (70%) +
+        Jaccard skill overlap (30%) — 0 GB model weights, zero Hugging Face calls.
+      * `sentence_transformers`: dense `all-MiniLM-L6-v2` cosine + Jaccard with
+        automatic fallback to `lexical` when offline.
+  - Selects top-K candidates (`K <= 12`) with all email PII stripped.
 
-Core Components:
-1.  **AI Persona Analysis**: LLM generates ideal cofounder profile from idea
-2.  **Smart Matching**: Grades candidates against idea-specific requirements
-3.  **Explainable Results**: Provides WHY each match makes sense
-4.  **Multi-Source Data**: Integrates GitHub, database profiles, and external APIs
+Stage 2 (EXACTLY 1 batched structured LLM call):
+  - Sends all Stage-1 top-K candidates in a single constrained-JSON batch call to
+    `ModelGateway` (`ModelTier.TIER1`, auto-escalating to `TIER2` on failure).
+  - Gracefully degrades to deterministic Stage-1 heuristic scores if the backend
+    is unavailable or a budget circuit breaker trips (never crashes with 500).
 """
 
-import os
+from __future__ import annotations
+
 import json
 import logging
-from typing import List, Dict, Any, Optional
+import os
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 from pydantic import BaseModel, Field
-from config import settings, Environment
-from groq import Groq
-
-from sqlalchemy.orm import Session
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
 from sqlalchemy import select
-from models.user_models import User
+from sqlalchemy.orm import Session
 
-# --- CONFIGURATION ---
+from config import Environment, settings
+from contracts.tools import BatchedCofounderEvaluation
+from exceptions import BudgetExceededError, ModelGatewayUnavailableError
+from models.user_models import User
+from services.model_gateway import ModelGateway, ModelTier, RunBudget, get_model_gateway
+
 logger = logging.getLogger(__name__)
 
-# Initialize Groq Client for AI Matching
-groq_client = None
-groq_api_key = os.getenv("GROQ_API_KEY")
-if groq_api_key:
-    try:
-        groq_client = Groq(api_key=groq_api_key)
-        logger.info("✅ Groq AI matching engine initialized")
-    except Exception as e:
-        logger.error(f"Failed to initialize Groq: {e}")
-else:
-    logger.warning("⚠️ GROQ_API_KEY not set. AI matching will use fallback mode.")
-
-# Suppress noisy logs
-logging.getLogger("urllib3").setLevel(logging.WARNING)
+MAX_STAGE2_BATCH_SIZE = 12
 
 
 # --- DATA MODELS ---
 
 class AIMatchResult(BaseModel):
-    """AI-analyzed match result with explainability."""
-    id: str  # Changed from user_id to match API response
+    """AI-analyzed match result with explainability (email PII stripped)."""
+
+    id: str
     name: str
-    role_type: str = "Co-founder"  # e.g., "Technical Architect", "Growth Lead"
+    role_type: str = "Co-founder"
     match_percentage: int
-    synergy_analysis: str  # WHY this person fits THIS specific idea
-    missing_skills_filled: List[str]  # Critical skills they bring
-    recommended_action: str  # "Must Connect", "Strong Option", "Explore", "Pass"
-    intro_message: str  # Personalized introduction message
+    synergy_analysis: str
+    missing_skills_filled: List[str]
+    recommended_action: str
+    intro_message: str
     location: Optional[str] = None
     bio: Optional[str] = None
-    skills: List[str] = []
-    interests: List[str] = []
-    
-    # Contact & Social Media Fields
+    skills: List[str] = Field(default_factory=list)
+    interests: List[str] = Field(default_factory=list)
+
     username: Optional[str] = None
-    email: Optional[str] = None
     linkedin_url: Optional[str] = None
     github_username: Optional[str] = None
     avatar_url: Optional[str] = None
     profile_url: Optional[str] = None
-    source: str = "local"  # 'local' or 'github'
-
-
-def _local_heuristic_match(idea_text: str, candidate_profile: Dict) -> AIMatchResult:
-    """Deterministic fallback matcher used when the LLM is unavailable or fails.
-
-    Uses simple but explainable heuristics: skill overlap, interest/domain match,
-    and bio keyword boosts. Returns a full AIMatchResult so the front-end gets
-    meaningful scores and explanations instead of zeros or generic text.
-    """
-    # Extract idea requirements with existing parser
-    req = parse_user_idea(idea_text)
-    req_skills = set(s.lower() for s in req.required_skills)
-    domain = req.domain.lower() if req.domain else ''
-
-    candidate_skills = set(s.lower() for s in candidate_profile.get('skills', []))
-    candidate_interests = set(i.lower() for i in candidate_profile.get('interests', []))
-    bio = (candidate_profile.get('bio') or '').lower()
-
-    # Skill overlap score (Jaccard-style)
-    if req_skills and candidate_skills:
-        inter = req_skills.intersection(candidate_skills)
-        union = req_skills.union(candidate_skills)
-        skill_score = len(inter) / max(1, len(union))
-    else:
-        skill_score = 0.0
-
-    # Domain/interest boost
-    domain_boost = 1.0 if (domain and (domain in candidate_interests or domain in bio)) else 0.0
-
-    # Bio skill mentions give small boosts
-    bio_boost = 0.0
-    for s in req_skills:
-        if s in bio:
-            bio_boost += 0.05
-
-    # Combine into a 0..1 score
-    score = (skill_score * 0.75) + (domain_boost * 0.2) + bio_boost
-    score = max(0.0, min(0.99, score))
-
-    # Map to percentage
-    pct = int(round(score * 100))
-
-    # Build synergy analysis
-    inter_skills = list(req_skills.intersection(candidate_skills))
-    if inter_skills:
-        synergy = f"Has {len(inter_skills)} key skill(s) relevant to the idea: {', '.join(inter_skills)}. Shows domain alignment in profile/bio."
-    elif domain_boost > 0:
-        synergy = f"Profile shows interest or experience in the {req.domain} domain; may bridge domain knowledge with product development."
-    else:
-        synergy = f"Limited explicit skill overlap; candidate may still contribute complementary strengths (experience, network, or execution)."
-
-    # Missing skills they fill (top candidate skills)
-    missing_filled = list(candidate_skills)[:4]
-
-    # Recommended action thresholds
-    if pct >= 80:
-        action = 'Must Connect'
-    elif pct >= 60:
-        action = 'Strong Option'
-    elif pct >= 40:
-        action = 'Explore'
-    else:
-        action = 'Pass'
-
-    candidate_name = candidate_profile.get('name', 'Candidate')
-    skills_preview = ', '.join(list(candidate_skills)[:3]) if candidate_skills else 'various areas'
-
-    intro = f"Hi {candidate_name.split()[0]}, I noticed your experience in {skills_preview}. I'm building a {req.domain} startup and think your background could add value — would you be open to a short chat?"
-
-    return AIMatchResult(
-        id=str(candidate_profile.get('id', 'unknown')),
-        name=candidate_name,
-        role_type="Potential Match",
-        match_percentage=pct,
-        synergy_analysis=synergy,
-        missing_skills_filled=missing_filled,
-        recommended_action=action,
-        intro_message=intro,
-        location=candidate_profile.get('location'),
-        bio=candidate_profile.get('bio'),
-        skills=candidate_profile.get('skills', []),
-        interests=candidate_profile.get('interests', []),
-        username=candidate_profile.get('username'),
-        avatar_url=candidate_profile.get('avatar_url'),
-        profile_url=candidate_profile.get('profile_url'),
-        source=candidate_profile.get('source', 'local')
-    )
-
-
-def analyze_match_with_ai(idea_context: str, candidate_profile: Dict) -> AIMatchResult:
-    """Primary entrypoint for matching a single candidate to an idea.
-
-    Attempts an LLM analysis when available. If the LLM client is not
-    configured or the LLM call/parse fails, falls back to a deterministic
-    local heuristic so the UI gets useful, explainable results.
-    """
-
-    # If there's no Groq client, use the local heuristic (deterministic)
-    if not groq_client:
-        return _local_heuristic_match(idea_context, candidate_profile)
-
-    # Build prompt with explicit JSON schema
-    skills_str = ', '.join(candidate_profile.get('skills', [])) or 'Not specified'
-    interests_str = ', '.join(candidate_profile.get('interests', [])) or 'Not specified'
-    prompt = f"""You are an Expert Co-founder Matchmaker for startups.
-
-**The Startup Idea:**
-"{idea_context}"
-
-**The Candidate Profile:**
-Name: {candidate_profile.get('name', 'Candidate')}
-Bio: {candidate_profile.get('bio', 'Not provided')}
-Skills: {skills_str}
-Interests: {interests_str}
-Personality: {candidate_profile.get('personality', 'Not specified')}
-Location: {candidate_profile.get('location', 'Not specified')}
-
-**Your Task:**
-Analyze if this candidate is a good co-founder fit for THIS SPECIFIC IDEA.
-DO NOT do generic matching. Look for deep synergy.
-
-Examples:
-- Fintech idea → Look for Security, Compliance skills even if not explicitly mentioned
-- Elderly app → Look for Accessibility, UX skills
-- B2B SaaS → Look for Enterprise sales, API design
-
-Return ONLY valid JSON with this EXACT structure (no other fields):
-{{
-    "role_type": "Suggested role title based on their strengths (e.g. 'CTO', 'CMO', 'Product Lead')",
-    "match_percentage": <integer 0-100 based on idea-specific fit>,
-    "synergy_analysis": "2-3 sentences explaining WHY they fit THIS specific idea (not generic skills)",
-    "missing_skills_filled": ["List 2-4 specific skills/experience they bring that are critical for THIS idea"],
-    "recommended_action": "One of: 'Must Connect' (80%+), 'Strong Option' (60-79%), 'Explore' (40-59%), 'Pass' (<40%)",
-    "intro_message": "A personalized 2-3 sentence introduction message to send to this candidate (mention specific synergies with the idea)"
-}}"""
-
-    try:
-        response = groq_client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
-            messages=[
-                {"role": "system", "content": "You are a precise JSON-only matching engine. Return valid JSON only."},
-                {"role": "user", "content": prompt}
-            ],
-            temperature=0.3,
-            response_format={"type": "json_object"}
-        )
-
-        # Write raw response to debug log for later inspection (if available)
-        try:
-            raw = response.choices[0].message.content
-            # append to debug file (best-effort)
-            debug_path = os.path.join(os.path.dirname(__file__), '..', 'logs', 'cofounder_llm_responses.log')
-            os.makedirs(os.path.dirname(debug_path), exist_ok=True)
-            with open(debug_path, 'a') as fh:
-                fh.write(json.dumps({'candidate': candidate_profile.get('id'), 'raw': raw}) + '\n')
-        except Exception:
-            # Non-fatal if logging fails
-            pass
-
-        # Parse JSON - if parsing fails, fall back to local heuristic
-        try:
-            result = json.loads(response.choices[0].message.content)
-        except Exception as e:
-            logger.error(f"Failed to parse LLM JSON for {candidate_profile.get('name')}: {e}")
-            return _local_heuristic_match(idea_context, candidate_profile)
-
-        candidate_name = candidate_profile.get('name', 'Unknown')
-
-        return AIMatchResult(
-            id=str(candidate_profile.get('id', 'unknown')),
-            name=candidate_name,
-            role_type=result.get('role_type', 'Co-founder'),
-            match_percentage=max(0, min(100, int(result.get('match_percentage', 50)))),
-            synergy_analysis=result.get('synergy_analysis', 'Analysis in progress...'),
-            missing_skills_filled=result.get('missing_skills_filled', [])[:4],
-            recommended_action=result.get('recommended_action', 'Explore'),
-            intro_message=result.get('intro_message', f"Hi {candidate_name}, I think we could collaborate well on this project. Let's connect!"),
-            location=candidate_profile.get('location'),
-            bio=candidate_profile.get('bio'),
-            skills=candidate_profile.get('skills', []),
-            interests=candidate_profile.get('interests', []),
-            username=candidate_profile.get('username'),
-            avatar_url=candidate_profile.get('avatar_url'),
-            profile_url=candidate_profile.get('profile_url'),
-            source=candidate_profile.get('source', 'local')
-        )
-
-    except Exception as e:
-        logger.error(f"AI matching error for {candidate_profile.get('name')}: {e}")
-        # Fall back to local heuristic so UI remains useful
-        return _local_heuristic_match(idea_context, candidate_profile)
-
-
-def get_smart_matches(
-    idea_text: str,
-    db: Session,
-    top_k: int = 10,
-    exclude_user_id: Optional[int] = None,
-    tenant_id: Optional[str] = None,
-) -> List[AIMatchResult]:
-    """
-    AI-Powered Orchestrator (tenant-scoped):
-    1. Takes the refined startup idea
-    2. Fetches active user profiles within the authorized tenant boundary
-    3. Runs analysis on each candidate
-    4. Sorts by match percentage and returns top_k matches
-    """
-    query = select(User).where(User.is_active.is_(True))
-    if tenant_id:
-        query = query.where(User.tenant_id == tenant_id)
-    if exclude_user_id:
-        query = query.where(User.id != exclude_user_id)
-    all_users = db.scalars(query).all()
-    
-    logger.info(f"🤖 Starting AI matching for {len(all_users)} candidates (excluding user {exclude_user_id})")
-    results = []
-    
-    for user in all_users:
-        try:
-            # Convert User model to dict for analyze_match_with_ai
-            candidate_dict = {
-                'id': user.id,
-                'name': user.name,
-                'bio': getattr(user, 'personality', None) or getattr(user, 'bio', None),  # Use personality as bio
-                'location': user.location,
-                'personality': getattr(user, 'personality', None),
-                'skills': [skill.name for skill in user.skills] if hasattr(user, 'skills') and user.skills else [],
-                'interests': [i.strip() for i in user.interest.split(',')] if user.interest else [],
-                # Social profile fields
-                'username': getattr(user, 'github_username', None),
-                'linkedin_url': getattr(user, 'linkedin_url', None),
-                'email': user.email if user.email != 'not_set' else None,
-                'avatar_url': getattr(user, 'avatar_url', None),
-                'profile_url': getattr(user, 'profile_url', None),
-                'source': getattr(user, 'source', 'local')
-            }
-            
-            match = analyze_match_with_ai(idea_text, candidate_dict)
-            results.append(match)
-        except Exception as e:
-            logger.error(f"Failed to analyze candidate {user.name}: {e}")
-            continue
-    
-    # Sort by AI match percentage (descending)
-    results.sort(key=lambda x: x.match_percentage, reverse=True)
-    
-    logger.info(f"✅ AI matching complete. Top match: {results[0].name if results else 'None'} ({results[0].match_percentage if results else 0}%)")
-    
-    return results[:top_k]
+    source: str = "local"
 
 
 class FounderProfile(BaseModel):
     """Represents a potential co-founder profile from any source."""
+
     id: str = Field(..., description="Unique identifier (e.g., github_username)")
     name: Optional[str] = None
-    source: str = Field(..., description="Origin of the data (e.g., 'github', 'wellfound')")
+    source: str = Field(..., description="Origin of the data (e.g., 'github', 'local')")
     profile_url: Optional[str] = None
     linkedin_url: Optional[str] = None
     github_username: Optional[str] = None
-    email: Optional[str] = None
     avatar_url: Optional[str] = None
-    skills: List[str] = []
-    interests: List[str] = []
+    skills: List[str] = Field(default_factory=list)
+    interests: List[str] = Field(default_factory=list)
     bio: Optional[str] = None
     location: Optional[str] = None
     activity_score: float = 0.0
-    raw_data: Dict[str, Any] = {}
+    raw_data: Dict[str, Any] = Field(default_factory=dict)
 
 
 class IdeaRequirements(BaseModel):
     """Structured requirements extracted from a user's startup idea."""
+
     domain: str
     required_skills: List[str]
     tech_stack: List[str]
@@ -350,6 +99,7 @@ class IdeaRequirements(BaseModel):
 
 class MatchResult(BaseModel):
     """A single ranked co-founder match."""
+
     profile: FounderProfile
     match_score: float = Field(..., description="Similarity score (0.0 to 1.0)")
     domain_fit: bool = False
@@ -357,248 +107,395 @@ class MatchResult(BaseModel):
     intro_message: str
 
 
-# --- 1. DATA SOURCE CONNECTORS ---
+# --- STAGE 1: DETERMINISTIC AIR-GAPPED PRE-FILTER ---
+
+
+def parse_user_idea(idea_text: str) -> IdeaRequirements:
+    """Deterministic keyword & domain extractor for Stage-1 pre-filtering."""
+    text_lower = (idea_text or "").lower()
+    common_skills = [
+        "python", "javascript", "typescript", "react", "node.js", "fastapi", "aws",
+        "docker", "kubernetes", "ai", "ml", "pytorch", "marketing", "sales",
+        "ui/ux", "fintech", "healthcare", "security", "compliance", "sql", "go", "rust",
+    ]
+    skills = [skill for skill in common_skills if skill in text_lower]
+
+    domain = "Other"
+    for d in ["fintech", "healthtech", "edtech", "saas", "e-commerce", "climatetech"]:
+        if d in text_lower:
+            domain = d.title()
+            break
+
+    return IdeaRequirements(
+        domain=domain,
+        required_skills=list(dict.fromkeys(skills)),
+        tech_stack=list(dict.fromkeys(skills)),
+        text_for_embedding=f"Idea for a {domain} startup. Skills: {', '.join(skills)}. {idea_text}",
+    )
+
+
+def _candidate_text(candidate: Dict[str, Any]) -> str:
+    parts = [
+        candidate.get("bio") or "",
+        " ".join(candidate.get("skills") or []),
+        " ".join(candidate.get("interests") or []),
+        candidate.get("location") or "",
+    ]
+    return " ".join(p.strip() for p in parts if p and p.strip())
+
+
+def _stage1_lexical_scores(
+    idea_text: str, candidates: List[Dict[str, Any]]
+) -> List[float]:
+    """True 0-GB deterministic TF-IDF cosine (70%) + Jaccard skill overlap (30%)."""
+    if not candidates:
+        return []
+
+    req = parse_user_idea(idea_text)
+    req_skills = {s.lower() for s in req.required_skills}
+    corpus = [idea_text] + [_candidate_text(c) for c in candidates]
+
+    # TF-IDF cosine similarity (0 GB, zero network calls)
+    try:
+        vectorizer = TfidfVectorizer(stop_words="english", ngram_range=(1, 2), max_features=2048)
+        matrix = vectorizer.fit_transform(corpus)
+        cos_scores = cosine_similarity(matrix[0:1], matrix[1:]).flatten()
+    except ValueError:
+        # Happens if corpus has only stop words / empty tokens
+        cos_scores = [0.0] * len(candidates)
+
+    scores: List[float] = []
+    for idx, cand in enumerate(candidates):
+        sem = float(max(0.0, min(1.0, cos_scores[idx])))
+        cand_skills = {s.lower().strip() for s in cand.get("skills") or [] if s}
+        if req_skills and cand_skills:
+            jaccard = len(req_skills & cand_skills) / max(1, len(req_skills | cand_skills))
+        else:
+            jaccard = 0.0
+        domain_bonus = (
+            0.1
+            if req.domain.lower() != "other"
+            and req.domain.lower() in _candidate_text(cand).lower()
+            else 0.0
+        )
+        combined = min(1.0, round(0.7 * sem + 0.3 * jaccard + domain_bonus, 4))
+        scores.append(combined)
+    return scores
+
+
+def _stage1_prefilter(
+    idea_text: str,
+    candidates: List[Dict[str, Any]],
+    *,
+    top_k: int,
+    embedding_mode: Optional[str] = None,
+) -> List[Tuple[Dict[str, Any], float]]:
+    """Rank candidates via Stage 1 air-gapped filter and slice top-K (capped <= 12)."""
+    if not candidates:
+        return []
+
+    mode = embedding_mode or settings.EMBEDDING_MODE
+    scores: Optional[List[float]] = None
+
+    if mode == "sentence_transformers":
+        try:
+            from services.matching_service import get_embedding_model
+
+            model = get_embedding_model()
+            idea_vec = model.encode(idea_text, convert_to_numpy=True).reshape(1, -1)
+            cand_texts = [_candidate_text(c) or "founder" for c in candidates]
+            cand_vecs = model.encode(cand_texts, convert_to_numpy=True)
+            raw_cos = cosine_similarity(idea_vec, cand_vecs).flatten()
+            req_skills = {s.lower() for s in parse_user_idea(idea_text).required_skills}
+            scores = []
+            for idx, cand in enumerate(candidates):
+                sem = float(max(0.0, min(1.0, (raw_cos[idx] + 1.0) / 2.0)))
+                cand_skills = {s.lower() for s in cand.get("skills") or [] if s}
+                jaccard = (
+                    len(req_skills & cand_skills) / max(1, len(req_skills | cand_skills))
+                    if (req_skills and cand_skills)
+                    else 0.0
+                )
+                scores.append(round(0.7 * sem + 0.3 * jaccard, 4))
+        except Exception as exc:
+            logger.warning(
+                f"sentence_transformers unavailable ({exc}); falling back to 0-GB lexical TF-IDF Stage 1"
+            )
+
+    if scores is None:
+        scores = _stage1_lexical_scores(idea_text, candidates)
+
+    paired = list(zip(candidates, scores))
+    paired.sort(key=lambda pair: pair[1], reverse=True)
+    capped_k = min(max(1, top_k), MAX_STAGE2_BATCH_SIZE)
+    return paired[:capped_k]
+
+
+def _local_heuristic_match(
+    idea_text: str, candidate_profile: Dict[str, Any], stage1_score: Optional[float] = None
+) -> AIMatchResult:
+    """Deterministic fallback matcher used when ModelGateway is unavailable or budget trips."""
+    req = parse_user_idea(idea_text)
+    req_skills = {s.lower() for s in req.required_skills}
+    candidate_skills = [s for s in candidate_profile.get("skills") or [] if s]
+    cand_skill_set = {s.lower() for s in candidate_skills}
+
+    if stage1_score is not None:
+        pct = max(25, min(95, int(round(stage1_score * 100))))
+    else:
+        overlap = len(req_skills & cand_skill_set) / max(1, len(req_skills | cand_skill_set)) if req_skills else 0.3
+        pct = max(25, min(95, int(round(overlap * 100))))
+
+    inter = sorted(req_skills & cand_skill_set)
+    if inter:
+        synergy = f"Brings {len(inter)} matching skill(s) ({', '.join(inter[:4])}) aligned with this {req.domain} build."
+    else:
+        synergy = f"Complementary background for this {req.domain} startup based on profile relevance."
+
+    action = "Must Connect" if pct >= 80 else ("Strong Option" if pct >= 60 else ("Explore" if pct >= 40 else "Pass"))
+    name = candidate_profile.get("name") or "Candidate"
+    preview = ", ".join(candidate_skills[:3]) or "product & engineering"
+
+    return AIMatchResult(
+        id=str(candidate_profile.get("id", "unknown")),
+        name=name,
+        role_type="Co-founder",
+        match_percentage=pct,
+        synergy_analysis=synergy,
+        missing_skills_filled=candidate_skills[:4],
+        recommended_action=action,
+        intro_message=f"Hi {name.split()[0]}, your background in {preview} aligns with our {req.domain} concept — open to a quick chat?",
+        location=candidate_profile.get("location"),
+        bio=candidate_profile.get("bio"),
+        skills=candidate_skills,
+        interests=candidate_profile.get("interests") or [],
+        username=candidate_profile.get("username"),
+        linkedin_url=candidate_profile.get("linkedin_url"),
+        github_username=candidate_profile.get("github_username"),
+        avatar_url=candidate_profile.get("avatar_url"),
+        profile_url=candidate_profile.get("profile_url"),
+        source=candidate_profile.get("source", "local"),
+    )
+
+
+# --- STAGE 2: SINGLE BATCHED STRUCTURED SCORING CALL ---
+
+
+def get_smart_matches(
+    idea_text: str,
+    db: Session,
+    top_k: int = 10,
+    exclude_user_id: Optional[int] = None,
+    tenant_id: Optional[str] = None,
+    *,
+    gateway: Optional[ModelGateway] = None,
+    budget: Optional[RunBudget] = None,
+) -> List[AIMatchResult]:
+    """2-Stage Tenant-Scoped Cofounder Matching Funnel (ZERO N+1 LLM calls).
+
+    Stage 1: Deterministic TF-IDF/embedding + Jaccard pre-filter -> top-K (<=12).
+    Stage 2: ONE single batched Tier-1 structured JSON call via ModelGateway.
+    """
+    query = select(User).where(User.is_active.is_(True))
+    if tenant_id:
+        query = query.where(User.tenant_id == tenant_id)
+    if exclude_user_id is not None:
+        query = query.where(User.id != exclude_user_id)
+
+    all_users = list(db.scalars(query).all())
+    if not all_users:
+        return []
+
+    # Build PII-free candidate dicts (explicitly NEVER include email)
+    candidates: List[Dict[str, Any]] = []
+    for user in all_users:
+        candidates.append(
+            {
+                "id": str(user.id),
+                "name": user.name,
+                "bio": getattr(user, "personality", None) or getattr(user, "bio", None) or "",
+                "location": user.location,
+                "skills": [skill.name for skill in user.skills] if user.skills else [],
+                "interests": [i.strip() for i in user.interest.split(",") if i.strip()] if user.interest else [],
+                "username": getattr(user, "github_username", None),
+                "linkedin_url": getattr(user, "linkedin_url", None),
+                "github_username": getattr(user, "github_username", None),
+                "avatar_url": getattr(user, "avatar_url", None),
+                "profile_url": getattr(user, "profile_url", None),
+                "source": getattr(user, "source", "local"),
+            }
+        )
+
+    # Stage 1: Air-gapped pre-filter (0 GB lexical TF-IDF + Jaccard by default)
+    shortlisted = _stage1_prefilter(idea_text, candidates, top_k=top_k)
+    if not shortlisted:
+        return []
+
+    candidate_by_id = {c["id"]: (c, s1) for c, s1 in shortlisted}
+
+    # Build compact, PII-free batch payload for Stage 2
+    batch_prompt_items = [
+        {
+            "candidate_id": c["id"],
+            "name": c["name"],
+            "location": c["location"] or "Unspecified",
+            "bio": (c["bio"] or "")[:240],
+            "skills": c["skills"][:8],
+            "interests": c["interests"][:5],
+            "stage1_similarity": s1,
+        }
+        for c, s1 in shortlisted
+    ]
+
+    system_prompt = (
+        "You are an expert startup cofounder evaluator. "
+        "Evaluate ALL candidates in the provided JSON batch against the startup idea in a SINGLE response. "
+        "Preserve each exact `candidate_id`. Never invent candidate IDs."
+    )
+    user_prompt = (
+        f"Startup Idea:\n{idea_text[:1500]}\n\n"
+        f"Candidates Batch (strictly PII-free):\n{json.dumps(batch_prompt_items, ensure_ascii=False)}"
+    )
+
+    gw = gateway or get_model_gateway()
+    try:
+        gw_result = gw.generate_structured_sync(
+            task_name="batched_cofounder_match",
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            schema_model=BatchedCofounderEvaluation,
+            tier=ModelTier.TIER1,
+            tenant_id=tenant_id or "default",
+            budget=budget,
+        )
+        eval_map = {e.candidate_id: e for e in gw_result.parsed.evaluations}
+        results: List[AIMatchResult] = []
+
+        for cid, (cand, s1) in candidate_by_id.items():
+            ev = eval_map.get(cid)
+            if ev is None:
+                results.append(_local_heuristic_match(idea_text, cand, stage1_score=s1))
+                continue
+            results.append(
+                AIMatchResult(
+                    id=cid,
+                    name=cand["name"],
+                    role_type=ev.role_type,
+                    match_percentage=ev.match_percentage,
+                    synergy_analysis=ev.synergy_analysis,
+                    missing_skills_filled=ev.missing_skills_filled[:4],
+                    recommended_action=ev.recommended_action,
+                    intro_message=ev.intro_message,
+                    location=cand.get("location"),
+                    bio=cand.get("bio"),
+                    skills=cand.get("skills", []),
+                    interests=cand.get("interests", []),
+                    username=cand.get("username"),
+                    linkedin_url=cand.get("linkedin_url"),
+                    github_username=cand.get("github_username"),
+                    avatar_url=cand.get("avatar_url"),
+                    profile_url=cand.get("profile_url"),
+                    source=cand.get("source", "local"),
+                )
+            )
+
+        results.sort(key=lambda r: r.match_percentage, reverse=True)
+        logger.info(
+            f"✅ 2-stage cofounder match complete: {len(all_users)} pool -> {len(shortlisted)} Stage-1 -> "
+            f"1 batched {gw_result.tier_used.value} call ({gw_result.model_id}, {gw_result.latency_ms}ms)"
+        )
+        return results[:top_k]
+
+    except (ModelGatewayUnavailableError, BudgetExceededError) as exc:
+        logger.warning(f"Stage-2 batched scoring degraded to Stage-1 heuristic: {exc.message}")
+        fallback = [_local_heuristic_match(idea_text, c, stage1_score=s1) for c, s1 in shortlisted]
+        fallback.sort(key=lambda r: r.match_percentage, reverse=True)
+        return fallback[:top_k]
+
+
+# --- LEGACY COMPATIBLE HELPERS ---
+
 
 def fetch_github_profiles(queries: List[str], max_per_query: int = 10) -> List[FounderProfile]:
-    """
-    Fetch developer profiles from GitHub based on search queries.
-    """
-    # Check feature flag
+    """Fetch developer profiles from GitHub based on search queries."""
     if not settings.FEATURE_REAL_GITHUB_API:
         if settings.ENVIRONMENT == Environment.DEVELOPMENT:
-            logger.info("Using mock GitHub profiles (FEATURE_REAL_GITHUB_API=False)")
             return [
-                FounderProfile(id='mock_gh_user_1', name='Alex Tech', source='github', profile_url='https://github.com/alexthedev', skills=['python', 'fastapi', 'react'], interests=['ai', 'saas'], bio='Building the future of AI assistants.'),
-                FounderProfile(id='mock_gh_user_2', name='Brenda Business', source='github', profile_url='https://github.com/brendabiz', skills=['marketing', 'strategy'], interests=['fintech', 'e-commerce'], bio='Growth marketer for startups.'),
+                FounderProfile(
+                    id="mock_gh_user_1",
+                    name="Alex Tech",
+                    source="github",
+                    profile_url="https://github.com/alexthedev",
+                    skills=["python", "fastapi", "react"],
+                    interests=["ai", "saas"],
+                    bio="Building the future of AI assistants.",
+                ),
+                FounderProfile(
+                    id="mock_gh_user_2",
+                    name="Brenda Business",
+                    source="github",
+                    profile_url="https://github.com/brendabiz",
+                    skills=["marketing", "strategy"],
+                    interests=["fintech", "e-commerce"],
+                    bio="Growth marketer for startups.",
+                ),
             ]
         return []
 
     if not settings.GITHUB_API_TOKEN:
-        logger.warning("GitHub API token not set, skipping GitHub search")
         return []
 
-    profiles = []
+    profiles: List[FounderProfile] = []
     headers = {
         "Authorization": f"token {settings.GITHUB_API_TOKEN}",
-        "Accept": "application/vnd.github.v3+json"
+        "Accept": "application/vnd.github.v3+json",
     }
-    
-    with httpx.Client() as client:
-        for query in queries:
+    with httpx.Client(timeout=15.0) as client:
+        for q in queries:
             try:
-                response = client.get(
+                resp = client.get(
                     f"{settings.GITHUB_API_URL}/search/users",
-                    params={"q": query, "per_page": max_per_query},
-                    headers=headers
+                    params={"q": q, "per_page": max_per_query},
+                    headers=headers,
                 )
-                if response.status_code == 200:
-                    data = response.json()
-                    for item in data.get("items", []):
-                        # Fetch user details for bio/skills
-                        try:
-                            user_resp = client.get(item["url"], headers=headers)
-                            if user_resp.status_code == 200:
-                                user_data = user_resp.json()
-                                profiles.append(FounderProfile(
-                                    id=str(user_data["id"]),
-                                    name=user_data.get("name") or user_data["login"],
+                if resp.status_code == 200:
+                    for item in resp.json().get("items", []):
+                        user_resp = client.get(item["url"], headers=headers)
+                        if user_resp.status_code == 200:
+                            ud = user_resp.json()
+                            profiles.append(
+                                FounderProfile(
+                                    id=str(ud["id"]),
+                                    name=ud.get("name") or ud["login"],
                                     source="github",
-                                    profile_url=user_data["html_url"],
-                                    skills=[], # GitHub doesn't provide skills directly
-                                    interests=[],
-                                    bio=user_data.get("bio") or ""
-                                ))
-                        except Exception as e:
-                            logger.error(f"Error fetching user details for {item['login']}: {e}")
+                                    profile_url=ud["html_url"],
+                                    bio=ud.get("bio") or "",
+                                )
+                            )
             except Exception as e:
-                logger.error(f"Error searching GitHub for {query}: {e}")
-                
+                logger.error(f"Error searching GitHub for {q}: {e}")
     return profiles
 
 
 def fetch_founder_datasets() -> List[FounderProfile]:
-    """
-    Load founder profiles from local or remote JSON/CSV datasets.
-    """
-    # Only load dummy data in development
     if settings.ENVIRONMENT != Environment.DEVELOPMENT:
         return []
-
-    dataset_path = os.path.join(os.path.dirname(__file__), 'founder_datasets', 'dummy_founders.json')
+    dataset_path = os.path.join(os.path.dirname(__file__), "founder_datasets", "dummy_founders.json")
     if not os.path.exists(dataset_path):
-        logger.warning(f"Dummy founder dataset not found at {dataset_path}")
         return []
-    
     try:
-        with open(dataset_path, 'r') as f:
+        with open(dataset_path, "r") as f:
             data = json.load(f)
-        
-        profiles = []
-        for item in data:
-            profiles.append(FounderProfile.model_validate(item))
-            
-        logger.info(f"Loaded {len(profiles)} profiles from local dataset.")
-        return profiles
+        return [FounderProfile.model_validate(item) for item in data]
     except Exception as e:
         logger.error(f"Error loading founder dataset: {e}")
         return []
-    return profiles
 
 
 def merge_and_clean_profiles(profile_lists: List[List[FounderProfile]]) -> List[FounderProfile]:
-    """
-    Merge profiles from multiple sources and deduplicate.
-    """
     merged: Dict[str, FounderProfile] = {}
-    for profile_list in profile_lists:
-        for profile in profile_list:
-            if profile.id not in merged:
-                merged[profile.id] = profile
+    for plist in profile_lists:
+        for p in plist:
+            if p.id not in merged:
+                merged[p.id] = p
     return list(merged.values())
-
-
-# --- 2. USER IDEA PROCESSING ---
-
-def parse_user_idea(idea_text: str) -> IdeaRequirements:
-    """
-    Parse the user's idea text to extract structured requirements.
-    
-    TODO: Replace with a more sophisticated NLP model (spaCy or local LLM).
-    For now, uses simple keyword-based heuristics.
-    """
-    text_lower = idea_text.lower()
-    
-    # Heuristic skill extraction
-    skills = []
-    common_skills = ['python', 'javascript', 'react', 'node.js', 'fastapi', 'aws', 'docker', 'ai', 'ml', 'marketing', 'sales', 'ui/ux']
-    for skill in common_skills:
-        if skill in text_lower:
-            skills.append(skill)
-            
-    # Heuristic domain extraction
-    domain = "Other"
-    domains = ["fintech", "healthtech", "edtech", "saas", "e-commerce"]
-    for d in domains:
-        if d in text_lower:
-            domain = d.title()
-            break
-            
-    return IdeaRequirements(
-        domain=domain,
-        required_skills=list(set(skills)),
-        tech_stack=list(set(skills)), # Simplified for now
-        text_for_embedding=f"Idea for a {domain} company. Required skills: {', '.join(skills)}. {idea_text}"
-    )
-
-
-# --- 3. MATCHING ENGINE ---
-
-class CofounderMatchingEngine:
-    """
-    The core engine that embeds and ranks profiles against an idea.
-    """
-    def __init__(self, model_name: str = 'all-MiniLM-L6-v2'):
-        self.model = None
-        # self.model = SentenceTransformer(model_name) # TODO: Uncomment when library is installed
-        logger.info("Matching engine initialized (model loading deferred).")
-
-    def _embed_text(self, texts: List[str]) -> Optional[Any]:
-        if not self.model:
-            logger.warning("SentenceTransformer model not loaded. Cannot compute embeddings.")
-            return None
-        # return self.model.encode(texts, convert_to_tensor=True)
-        pass
-
-    def rank_profiles(self, requirements: IdeaRequirements, profiles: List[FounderProfile]) -> List[MatchResult]:
-        """
-        Rank profiles against idea requirements using semantic similarity or keyword matching.
-        """
-        results = []
-        
-        # Prepare requirements set
-        req_skills = set(s.lower() for s in requirements.required_skills)
-        domain = requirements.domain.lower()
-        
-        for profile in profiles:
-            # Calculate score based on skills overlap and domain match
-            profile_skills = set(s.lower() for s in profile.skills)
-            profile_interests = set(i.lower() for i in profile.interests)
-            
-            # Jaccard similarity for skills
-            if req_skills and profile_skills:
-                intersection = req_skills.intersection(profile_skills)
-                union = req_skills.union(profile_skills)
-                skill_score = len(intersection) / len(union)
-            else:
-                skill_score = 0.0
-                
-            # Domain match bonus
-            domain_score = 0.0
-            if domain in profile_interests or any(domain in i for i in profile_interests):
-                domain_score = 1.0
-            
-            # Weighted score (70% skills, 30% domain)
-            final_score = (skill_score * 0.7) + (domain_score * 0.3)
-            
-            # Boost for bio keywords
-            if profile.bio:
-                bio_lower = profile.bio.lower()
-                if domain in bio_lower:
-                    final_score += 0.1
-                for skill in req_skills:
-                    if skill in bio_lower:
-                        final_score += 0.05
-            
-            # Cap at 0.99
-            final_score = min(0.99, final_score)
-            
-            if final_score < 0.1: continue # Minimum threshold
-            
-            why_matched = f"Matched on {len(req_skills.intersection(profile_skills))} skills and domain relevance."
-            intro = f"Hi {profile.name.split()[0]}, I came across your profile and was impressed by your work in {profile.interests[0] if profile.interests else 'your domain'}. I'm building a startup in the {requirements.domain} space and thought your skills could be a great fit. Would you be open to a brief chat?"
-
-            results.append(MatchResult(
-                profile=profile,
-                match_score=final_score,
-                domain_fit=(domain_score > 0),
-                why_matched=why_matched,
-                intro_message=intro
-            ))
-            
-        return sorted(results, key=lambda r: r.match_score, reverse=True)
-
-
-# --- 4. API-FACING FUNCTION ---
-
-def get_top_cofounders(idea_text: str, top_k: int = 10) -> List[MatchResult]:
-    """
-    Orchestrates the full co-founder matching workflow.
-    """
-    # 1. Parse idea
-    requirements = parse_user_idea(idea_text)
-    
-    # 2. Fetch profiles from all sources
-    # For now, we'll use mock queries
-    queries = requirements.required_skills + [requirements.domain]
-    github_profiles = fetch_github_profiles(queries)
-    dataset_profiles = fetch_founder_datasets()
-    
-    all_profiles = merge_and_clean_profiles([github_profiles, dataset_profiles])
-    
-    # 3. Rank profiles
-    # engine = CofounderMatchingEngine() # TODO: Initialize properly
-    # ranked_matches = engine.rank_profiles(requirements, all_profiles)
-    
-    # MOCK IMPLEMENTATION until model is integrated
-    ranked_matches = [
-        MatchResult(
-            profile=p,
-            match_score=0.85 - (i * 0.1),
-            domain_fit=True,
-            why_matched="Strong skill and domain overlap (mocked).",
-            intro_message=f"Hi {p.name.split()[0]}, I saw your profile and thought your skills in {p.skills[0]} would be a great fit for my new {requirements.domain} startup. Let's connect."
-        ) for i, p in enumerate(all_profiles)
-    ]
-
-    return ranked_matches[:top_k]
-

@@ -20,9 +20,8 @@ pydantic-settings>=2.1.0  # For environment config management
 email-validator>=2.1.0  # For email validation
 
 # ==========================================
-# AI/NLP INTEGRATION
+# AI / LOCAL GATEWAY & GRAPH ORCHESTRATION
 # ==========================================
-langchain-groq>=0.1.0
 langchain>=0.1.0
 langgraph>=0.0.40
 langgraph-checkpoint-postgres>=2.0.0
@@ -73,8 +72,12 @@ tenacity>=8.2.0  # Retry logic
 python-dateutil>=2.8.0
 
 # ==========================================
-# MONITORING & LOGGING
+# MONITORING, OPENTELEMETRY & LOGGING
 # ==========================================
+opentelemetry-api>=1.25.0
+opentelemetry-sdk>=1.25.0
+opentelemetry-exporter-otlp-proto-http>=1.25.0
+openinference-semantic-conventions>=0.1.12
 sentry-sdk[fastapi]>=1.40.0  # Error tracking
 prometheus-client>=0.19.0  # Metrics
 python-json-logger>=2.0.0  # Structured logging

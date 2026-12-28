@@ -8,9 +8,10 @@ import sys
 from pathlib import Path
 from contextlib import asynccontextmanager
 
-# Load environment variables FIRST
+# Load environment variables FIRST (skip personal .env during automated test runs)
 from dotenv import load_dotenv
-load_dotenv()
+if os.getenv("TESTING", "").lower() != "true" and os.getenv("ENVIRONMENT", "").lower() != "testing":
+    load_dotenv()
 
 # Import enterprise infrastructure
 from config import settings, get_settings
@@ -19,10 +20,13 @@ from middleware import setup_middleware
 from exceptions import ElevareException
 
 # FastAPI imports
-from fastapi import FastAPI, Request, Depends
+from fastapi import FastAPI, Request, Depends, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
+
+from observability.telemetry import get_telemetry, init_telemetry, render_prometheus_metrics
+from security import Principal, get_current_principal, require_role
 
 # API routers
 from api.validation import router as validation_router
@@ -52,6 +56,7 @@ async def lifespan(app: FastAPI):
     logger.info(f"🚀 Starting {settings.APP_NAME} v{settings.APP_VERSION}")
     logger.info(f"📊 Environment: {settings.ENVIRONMENT.value}")
     logger.info(f"🔧 Debug Mode: {settings.DEBUG}")
+    init_telemetry()
     
     # Verify PostgreSQL connectivity (Alembic owns schema migrations in production)
     from sqlalchemy import text
@@ -95,6 +100,7 @@ async def lifespan(app: FastAPI):
     
     # SHUTDOWN
     logger.info(f"🛑 Shutting down {settings.APP_NAME}")
+    get_telemetry().shutdown()
     
     # Cleanup Redis
     try:
@@ -169,27 +175,20 @@ def create_application() -> FastAPI:
     @app.get("/healthz", tags=["Health"])
     @app.get("/health", tags=["Health"])
     async def health_check():
-        """
-        Health check endpoint for load balancers and monitoring.
-        Returns system status and configuration info.
-        """
-        from services.dimensional_analyzer import DimensionalAnalyzer
-        
-        try:
-            analyzer = DimensionalAnalyzer()
-            active_model = analyzer.client.model if hasattr(analyzer, 'client') else settings.GROQ_MODEL
-        except Exception:
-            active_model = settings.GROQ_MODEL
-        
+        """Health check reporting PostgreSQL, local ModelGateway, and air-gap status."""
         health_data = {
             "status": "ok",
             "app": settings.APP_NAME,
             "version": settings.APP_VERSION,
             "environment": settings.ENVIRONMENT.value,
-            "active_model": active_model,
+            "llm_provider": settings.LLM_PROVIDER,
+            "active_model": settings.effective_tier1_model,
+            "tier1_model": settings.effective_tier1_model,
+            "tier2_model": settings.TIER2_MODEL,
+            "allow_remote_public_llm": settings.ALLOW_REMOTE_PUBLIC_LLM,
+            "embedding_mode": settings.EMBEDDING_MODE,
         }
-        
-        # Add detailed info in development
+
         if not settings.is_production:
             health_data["features"] = {
                 "cofounder_matching": settings.FEATURE_COFOUNDER_MATCHING,
@@ -197,8 +196,22 @@ def create_application() -> FastAPI:
                 "collaboration": settings.FEATURE_COLLABORATION,
                 "dimensional_analysis": settings.FEATURE_DIMENSIONAL_ANALYSIS,
             }
-        
+
         return health_data
+
+    if settings.METRICS_ENABLED:
+        if settings.METRICS_REQUIRE_AUTH:
+            @app.get("/metrics", tags=["Observability"])
+            async def prometheus_metrics(
+                _principal: Principal = Depends(require_role("admin")),
+            ):
+                payload, content_type = render_prometheus_metrics()
+                return Response(content=payload, media_type=content_type)
+        else:
+            @app.get("/metrics", tags=["Observability"])
+            async def prometheus_metrics_open():
+                payload, content_type = render_prometheus_metrics()
+                return Response(content=payload, media_type=content_type)
     
     @app.get("/", response_class=HTMLResponse, tags=["Frontend"])
     async def root(request: Request):

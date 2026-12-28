@@ -34,10 +34,14 @@ os.environ.setdefault(
     ),
 )
 os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
-os.environ.setdefault("GROQ_API_KEY", "mock_groq_key")
-os.environ.setdefault("GITHUB_TOKEN", "mock_github_token")
-os.environ.setdefault("SERPAPI_API_KEY", "mock_serp_key")
+os.environ["LLM_PROVIDER"] = "mock"
+os.environ["ALLOW_REMOTE_PUBLIC_LLM"] = "false"
+os.environ["EMBEDDING_MODE"] = "lexical"
+os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] = ""
 os.environ["USE_SIMPLE_PARSE_FIRST"] = "false"
+# Explicitly verify tests run with ZERO paid cloud API keys
+os.environ.pop("GROQ_API_KEY", None)
+os.environ.pop("OPENAI_API_KEY", None)
 
 from db.database import Base, build_database_urls, get_db, get_sync_db  # noqa: E402
 from models.user_models import Skill, Tenant, User  # noqa: E402
@@ -165,11 +169,14 @@ def mock_redis(mocker):
 
 @pytest.fixture(scope="function")
 def mock_external_apis(mocker):
-    """Mock external network calls (Groq, Google Trends, GitHub)."""
-    mock_groq = MagicMock()
-    mock_groq.chat.completions.create.return_value.choices[0].message.content = '{"mock": "response"}'
-    mocker.patch("groq.Groq", return_value=mock_groq)
-    mocker.patch("api.validation.groq_client", mock_groq)
+    """Ensure zero external network calls (air-gapped MOCK ModelGateway, Trends, GitHub)."""
+    from config import settings
+    from services.model_gateway import reset_model_gateway
+
+    settings.LLM_PROVIDER = "mock"
+    settings.ALLOW_REMOTE_PUBLIC_LLM = False
+    settings.EMBEDDING_MODE = "lexical"
+    gw = reset_model_gateway(settings)
 
     # Prevent real Google Trends network calls
     mock_trends = MagicMock()
@@ -178,7 +185,7 @@ def mock_external_apis(mocker):
 
     # Mock GitHub HTTP requests
     mocker.patch("httpx.AsyncClient.get", return_value=MagicMock(status_code=200, json=lambda: {}))
-    return mock_groq
+    return gw
 
 
 @pytest.fixture(scope="function")

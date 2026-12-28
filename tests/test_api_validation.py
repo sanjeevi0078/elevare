@@ -1,29 +1,13 @@
-import json
 from fastapi.testclient import TestClient
 
 
-def test_refine_idea_success(client: TestClient, founder_auth, mock_external_apis):
-    """Test the authenticated /refine-idea endpoint with a valid input."""
-    mock_refined_idea = {
-        "idea_title": "Test Startup",
-        "problem_statement": "Testing is hard",
-        "solution_concept": "Automated testing",
-        "target_user": "Developers",
-        "core_domain": "SaaS",
-        "suggested_location": "US",
-        "initial_feasibility_score": 4.5,
-        "nlp_suggestions": ["Add more tests"],
-    }
-
-    mock_external_apis.chat.completions.create.return_value.choices[0].message.content = json.dumps(
-        mock_refined_idea
-    )
-
+def test_refine_idea_success(client: TestClient, founder_auth):
+    """Test authenticated /refine-idea via zero-key local MOCK ModelGateway."""
     response = client.post(
         "/refine-idea",
         headers=founder_auth["headers"],
         json={
-            "raw_idea_text": "I want to build a startup that helps developers test their code automatically."
+            "raw_idea_text": "I want to build a SaaS platform that helps developers automate API testing."
         },
     )
 
@@ -33,7 +17,16 @@ def test_refine_idea_success(client: TestClient, founder_auth, mock_external_api
     assert "refined_idea" in data
     assert "market_profile" in data
     assert "overall_confidence_score" in data
-    assert data["refined_idea"]["idea_title"] == "Test Startup"
+    assert data["refined_idea"]["idea_title"]
+    assert data["refined_idea"]["core_domain"] in {
+        "Fintech",
+        "HealthTech",
+        "EdTech",
+        "SaaS",
+        "E-commerce",
+        "ClimateTech",
+        "Other",
+    }
 
 
 def test_refine_idea_too_short(client: TestClient, founder_auth):

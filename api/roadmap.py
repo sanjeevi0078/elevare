@@ -14,21 +14,21 @@ from pydantic import BaseModel, Field
 import redis
 
 from config import settings
+from contracts.tools import RoadmapGenerationPayload
 from logger import logger
-from exceptions import AuthorizationError, ElevareException, RedisError, IdeaNotFoundError
+from exceptions import (
+    AuthorizationError,
+    BudgetExceededError,
+    ElevareException,
+    IdeaNotFoundError,
+    ModelGatewayUnavailableError,
+    RedisError,
+)
 from security import Principal, assert_tenant_access, get_current_principal
+from services.model_gateway import ModelTier, get_model_gateway
 
 router = APIRouter(tags=["roadmap"])
 
-# Lazy Groq client initialization
-groq_client: Optional[Any] = None
-try:
-    from groq import Groq
-    api_key = os.getenv("GROQ_API_KEY")
-    if api_key:
-        groq_client = Groq(api_key=api_key)
-except Exception as e:
-    logger.exception("Failed to initialize Groq client for roadmap generation")
 
 def get_redis() -> redis.Redis:
     return redis.from_url(settings.REDIS_URL)
@@ -370,18 +370,13 @@ def _generate_fallback_roadmap(idea_profile: Dict[str, Any]) -> PersonalizedRoad
     )
 
 
-def _generate_roadmap_with_groq(idea_profile: Dict[str, Any]) -> PersonalizedRoadmap:
-    """Generate personalized roadmap using Groq AI, with fallback on failure"""
-    global groq_client
-    
-    if not groq_client:
-        logger.warning("Groq client not available, using fallback roadmap generator")
-        return _generate_fallback_roadmap(idea_profile)
-    
+def _generate_roadmap_with_gateway(
+    idea_profile: Dict[str, Any], *, tenant_id: str = "default"
+) -> PersonalizedRoadmap:
+    """Generate personalized roadmap via air-gapped ModelGateway (Tier 2), with template fallback."""
     refined = idea_profile.get("refined_idea", {})
     market = idea_profile.get("market_profile", {})
-    
-    # Build context for AI
+
     context = f"""
 IDEA PROFILE:
 Title: {refined.get('idea_title', 'Unnamed Idea')}
@@ -395,47 +390,34 @@ Market Viability: {market.get('market_viability_score', 0.0)}/5.0
 Competitors: {market.get('raw_competitor_count', 'Unknown')}
 Overall Confidence: {idea_profile.get('overall_confidence_score', 0.0)}/5.0
 """
-    
+
     try:
-        response = groq_client.chat.completions.create(
-            model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
-            messages=[
-                {"role": "system", "content": ROADMAP_SYSTEM_PROMPT},
-                {"role": "user", "content": context}
-            ],
-            temperature=0.3,  # Lower temp for more consistent structure
-            max_tokens=2000,
+        gw = get_model_gateway()
+        result = gw.generate_structured_sync(
+            task_name="personalized_roadmap",
+            system_prompt=ROADMAP_SYSTEM_PROMPT,
+            user_prompt=context,
+            schema_model=RoadmapGenerationPayload,
+            tier=ModelTier.TIER2,
+            tenant_id=tenant_id,
         )
-        
-        content = response.choices[0].message.content
-        
-        # Extract JSON from response
-        content = content.strip()
-        if content.startswith("```"):
-            import re
-            content = re.sub(r"```(?:json)?", "", content, flags=re.IGNORECASE)
-        
-        # Parse JSON
-        roadmap_data = json.loads(content)
-        
-        # Build PersonalizedRoadmap object
+        roadmap_data = result.parsed
         return PersonalizedRoadmap(
             idea_id=idea_profile.get("id", 0),
             idea_title=refined.get("idea_title", "Unnamed Idea"),
             core_domain=refined.get("core_domain", "Other"),
-            total_duration_months=roadmap_data.get("total_duration_months", 12),
-            phases=[RoadmapPhase(**phase) for phase in roadmap_data.get("phases", [])],
-            critical_path=roadmap_data.get("critical_path", []),
-            funding_requirements=roadmap_data.get("funding_requirements", {}),
-            team_requirements=roadmap_data.get("team_requirements", {}),
-            generated_at=datetime.now().timestamp()
+            total_duration_months=roadmap_data.total_duration_months,
+            phases=[RoadmapPhase(**phase.model_dump()) for phase in roadmap_data.phases],
+            critical_path=roadmap_data.critical_path,
+            funding_requirements=roadmap_data.funding_requirements,
+            team_requirements=roadmap_data.team_requirements,
+            generated_at=datetime.now().timestamp(),
         )
-        
-    except json.JSONDecodeError as e:
-        logger.error(f"Failed to parse Groq roadmap response: {e}. Using fallback.")
+    except (ModelGatewayUnavailableError, BudgetExceededError) as exc:
+        logger.warning(f"ModelGateway roadmap generation degraded ({exc.message}); using fallback template.")
         return _generate_fallback_roadmap(idea_profile)
-    except Exception as e:
-        logger.warning(f"Groq roadmap generation failed: {e}. Using fallback template.")
+    except Exception as exc:
+        logger.warning(f"Roadmap generation failed ({exc}); using fallback template.")
         return _generate_fallback_roadmap(idea_profile)
 
 
@@ -462,7 +444,7 @@ def generate_roadmap(
             return PersonalizedRoadmap(**json.loads(cached_roadmap))
 
         logger.info(f"Generating AI roadmap for idea {idea_id}")
-        roadmap = _generate_roadmap_with_groq(idea_profile)
+        roadmap = _generate_roadmap_with_gateway(idea_profile, tenant_id=principal.tenant_id)
 
         r.setex(
             f"roadmap:{principal.tenant_id}:{idea_id}",

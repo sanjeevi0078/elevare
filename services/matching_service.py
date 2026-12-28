@@ -20,12 +20,13 @@ from functools import lru_cache
 from typing import Dict, Iterable, List, Optional, Set, Tuple, Union
 
 import numpy as np
-from pydantic import BaseModel, Field
-from sentence_transformers import SentenceTransformer
+from pydantic import BaseModel, ConfigDict, Field
+from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from config import settings
 from models.user_models import Skill, User
 
 logger = logging.getLogger(__name__)
@@ -36,13 +37,13 @@ logger = logging.getLogger(__name__)
 # =============================================================================
 
 class ModelCache:
-    """Singleton cache for the SentenceTransformer model.
-    
-    Ensures we only load the model once, regardless of how many times
-    the matching engine is instantiated.
+    """Lazy singleton cache for optional SentenceTransformer embeddings.
+
+    Only loads `all-MiniLM-L6-v2` when `EMBEDDING_MODE=sentence_transformers`.
+    In default `lexical` mode, zero Hugging Face downloads occur.
     """
     _instance: Optional['ModelCache'] = None
-    _model: Optional[SentenceTransformer] = None
+    _model: Optional[Any] = None
     _model_name: str = 'all-MiniLM-L6-v2'
     
     def __new__(cls) -> 'ModelCache':
@@ -51,8 +52,10 @@ class ModelCache:
         return cls._instance
     
     @property
-    def model(self) -> SentenceTransformer:
+    def model(self):
         if self._model is None:
+            from sentence_transformers import SentenceTransformer
+
             logger.info(f"🔧 Loading SentenceTransformer model: {self._model_name}")
             self._model = SentenceTransformer(self._model_name)
             logger.info(f"✅ Model loaded successfully: {self._model_name}")
@@ -63,8 +66,8 @@ class ModelCache:
 _model_cache = ModelCache()
 
 
-def get_embedding_model() -> SentenceTransformer:
-    """Get the cached SentenceTransformer model."""
+def get_embedding_model():
+    """Get the cached SentenceTransformer model (lazy)."""
     return _model_cache.model
 
 
@@ -84,8 +87,7 @@ class MatchScore(BaseModel):
     complementary_skills: List[str] = Field(default_factory=list, description="Skills the other user brings")
     explanation: str = Field(default="", description="Human-readable match explanation")
     
-    class Config:
-        extra = "forbid"
+    model_config = ConfigDict(extra="forbid")
 
 
 class ProjectRequirements(BaseModel):
@@ -133,45 +135,50 @@ class CofounderMatchingEngine:
     SEMANTIC_WEIGHT = 0.7
     SKILL_WEIGHT = 0.3
     
-    def __init__(self, db: Session):
+    def __init__(self, db: Session, embedding_mode: Optional[str] = None):
         """
         Initialize the matching engine.
-        
-        Args:
-            db: SQLAlchemy database session
+
+        In default `lexical` mode, uses deterministic TF-IDF + Jaccard with 0 GB
+        model weights and zero Hugging Face network calls.
         """
         self.db = db
-        self._model = get_embedding_model()
+        self.embedding_mode = embedding_mode or settings.EMBEDDING_MODE
+        self._model = None
+        if self.embedding_mode == "sentence_transformers":
+            try:
+                self._model = get_embedding_model()
+            except Exception as exc:
+                logger.warning(f"SentenceTransformer unavailable ({exc}); falling back to lexical mode")
+                self.embedding_mode = "lexical"
         self._embedding_cache: Dict[int, np.ndarray] = {}
-        logger.debug("CofounderMatchingEngine initialized")
-    
-    # -------------------------------------------------------------------------
-    # EMBEDDING GENERATION
-    # -------------------------------------------------------------------------
-    
+        logger.debug(f"CofounderMatchingEngine initialized (mode={self.embedding_mode})")
+
+    def _lexical_similarity(self, text_a: str, text_b: str) -> float:
+        a = (text_a or "").strip()
+        b = (text_b or "").strip()
+        if not a or not b:
+            return 0.0
+        try:
+            vec = TfidfVectorizer(stop_words="english", ngram_range=(1, 2))
+            mat = vec.fit_transform([a, b])
+            return float(max(0.0, min(1.0, cosine_similarity(mat[0:1], mat[1:2])[0][0])))
+        except ValueError:
+            return 0.0
+
     def generate_embedding(self, text: str) -> np.ndarray:
-        """
-        Generate a 384-dimensional embedding vector for the given text.
-        
-        Args:
-            text: Input text to embed (bio, description, etc.)
-            
-        Returns:
-            numpy array of shape (384,) representing the semantic meaning
-        """
+        """Generate embedding when sentence_transformers is active, else deterministic hashed bag vector."""
         if not text or not text.strip():
-            # Return zero vector for empty text (neutral in cosine similarity)
             return np.zeros(384)
-        
-        # Clean and encode
-        clean_text = text.strip()
-        embedding = self._model.encode(clean_text, convert_to_numpy=True)
-        
-        # Ensure it's 1D
-        if embedding.ndim > 1:
-            embedding = embedding.flatten()
-        
-        return embedding
+        if self._model is not None:
+            embedding = self._model.encode(text.strip(), convert_to_numpy=True)
+            return embedding.flatten() if embedding.ndim > 1 else embedding
+        # Lightweight deterministic hashing projection for lexical mode
+        vec = np.zeros(384, dtype=np.float32)
+        for token in text.lower().split():
+            vec[hash(token) % 384] += 1.0
+        norm = float(np.linalg.norm(vec))
+        return (vec / norm) if norm > 0 else vec
     
     def _build_user_context(self, user: Union[User, UserProfile]) -> str:
         """

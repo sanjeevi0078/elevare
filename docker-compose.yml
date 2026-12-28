@@ -25,10 +25,18 @@ services:
       - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
       - REDIS_URL=redis://redis:6379/0
       - ENVIRONMENT=${ENVIRONMENT:-development}
+      - LLM_PROVIDER=${LLM_PROVIDER:-mock}
+      - LLM_BASE_URL=${LLM_BASE_URL:-http://host.docker.internal:8080/v1}
+      - TIER2_BASE_URL=${TIER2_BASE_URL:-}
+      - ALLOW_REMOTE_PUBLIC_LLM=${ALLOW_REMOTE_PUBLIC_LLM:-false}
+      - EMBEDDING_MODE=${EMBEDDING_MODE:-lexical}
+      - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-http://phoenix:6006/v1/traces}
     depends_on:
       db:
         condition: service_healthy
       redis:
+        condition: service_started
+      phoenix:
         condition: service_started
     networks:
       - elevare-network
@@ -78,6 +86,23 @@ services:
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------
+  # Observability (Self-Hosted Arize Phoenix - Standard OpenTelemetry OTLP)
+  # ---------------------------------------------------------------------------
+  phoenix:
+    image: arizephoenix/phoenix:latest
+    container_name: elevare-phoenix
+    ports:
+      - "6006:6006"
+      - "4317:4317"
+    environment:
+      - PHOENIX_WORKING_DIR=/phoenix
+    volumes:
+      - phoenix_data:/phoenix
+    networks:
+      - elevare-network
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
   # Frontend (Next.js)
   # ---------------------------------------------------------------------------
   frontend:
@@ -110,4 +135,6 @@ volumes:
   postgres_data:
     driver: local
   redis_data:
+    driver: local
+  phoenix_data:
     driver: local

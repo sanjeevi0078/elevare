@@ -364,6 +364,133 @@ class SendConnectionEmailOutput(BaseModel):
 
 
 # =============================================================================
+# STRUCTURED LLM OUTPUT CONTRACTS (Constrained Decoding for Sprint 2+)
+# =============================================================================
+
+
+class BatchedCandidateScore(BaseModel):
+    """Structured per-candidate evaluation emitted inside a single batched call."""
+
+    candidate_id: str = Field(..., min_length=1, max_length=64)
+    role_type: str = Field(..., min_length=2, max_length=80)
+    match_percentage: int = Field(..., ge=0, le=100)
+    synergy_analysis: str = Field(..., min_length=10, max_length=600)
+    missing_skills_filled: List[str] = Field(default_factory=list, max_length=6)
+    recommended_action: Literal["Must Connect", "Strong Option", "Explore", "Pass"]
+    intro_message: str = Field(..., min_length=10, max_length=400)
+    model_config = ConfigDict(extra="forbid")
+
+
+class BatchedCofounderEvaluation(BaseModel):
+    """Single batched Stage-2 scoring output replacing the N+1 LLM loop."""
+
+    evaluations: List[BatchedCandidateScore] = Field(default_factory=list)
+    model_config = ConfigDict(extra="forbid")
+
+
+class DimensionalScoresPayload(BaseModel):
+    problem_clarity: float = Field(..., ge=0.0, le=1.0)
+    problem_significance: float = Field(..., ge=0.0, le=1.0)
+    solution_specificity: float = Field(..., ge=0.0, le=1.0)
+    technical_complexity: Literal["low", "medium", "high"]
+    market_validation: float = Field(..., ge=0.0, le=1.0)
+    technical_viability: float = Field(..., ge=0.0, le=1.0)
+    differentiation: float = Field(..., ge=0.0, le=1.0)
+    scalability: float = Field(..., ge=0.0, le=1.0)
+    model_config = ConfigDict(extra="forbid")
+
+
+class DimensionalAnalysisPayload(BaseModel):
+    scores: DimensionalScoresPayload
+    explanations: Dict[str, str] = Field(default_factory=dict)
+    focus_areas: List[str] = Field(default_factory=list, max_length=5)
+    top_strengths: List[str] = Field(default_factory=list, max_length=5)
+    domain: List[str] = Field(..., min_length=1, max_length=3)
+    domain_confidence: float = Field(..., ge=0.0, le=1.0)
+    model_config = ConfigDict(extra="forbid")
+
+
+class RoadmapPhasePayload(BaseModel):
+    phase_number: int = Field(..., ge=1, le=10)
+    title: str = Field(..., min_length=2, max_length=120)
+    subtitle: str = Field(default="", max_length=200)
+    timeline: str = Field(..., min_length=2, max_length=60)
+    description: str = Field(..., min_length=10, max_length=600)
+    key_activities: List[str] = Field(..., min_length=1, max_length=8)
+    deliverables: List[str] = Field(..., min_length=1, max_length=8)
+    success_metrics: List[str] = Field(..., min_length=1, max_length=6)
+    estimated_cost: Optional[str] = Field(default=None, max_length=80)
+    risk_level: Literal["Low", "Medium", "High"] = "Medium"
+    model_config = ConfigDict(extra="forbid")
+
+
+class RoadmapGenerationPayload(BaseModel):
+    total_duration_months: int = Field(..., ge=1, le=60)
+    phases: List[RoadmapPhasePayload] = Field(..., min_length=1, max_length=8)
+    critical_path: List[str] = Field(default_factory=list, max_length=8)
+    funding_requirements: Dict[str, str] = Field(default_factory=dict)
+    team_requirements: Dict[str, int] = Field(default_factory=dict)
+    model_config = ConfigDict(extra="forbid")
+
+
+class OutreachDraftPayload(BaseModel):
+    draft_message: str = Field(..., min_length=10, max_length=240)
+    model_config = ConfigDict(extra="forbid")
+
+
+class EventItemPayload(BaseModel):
+    title: str = Field(..., min_length=2, max_length=160)
+    date: str = Field(..., min_length=2, max_length=80)
+    location: str = Field(..., min_length=2, max_length=120)
+    type: str = Field(..., min_length=2, max_length=40)
+    relevance: str = Field(..., min_length=5, max_length=300)
+    url: Optional[str] = Field(default=None, max_length=300)
+    price: Optional[str] = Field(default="Free", max_length=60)
+    tag: Optional[str] = Field(default=None, max_length=40)
+    model_config = ConfigDict(extra="forbid")
+
+
+class EventListPayload(BaseModel):
+    events: List[EventItemPayload] = Field(default_factory=list, max_length=10)
+    model_config = ConfigDict(extra="forbid")
+
+
+class SyntheticPersonaPayload(BaseModel):
+    name: str = Field(..., min_length=2, max_length=100)
+    role_type: str = Field(..., min_length=2, max_length=80)
+    bio: str = Field(..., min_length=10, max_length=500)
+    top_strengths: List[str] = Field(default_factory=list, max_length=6)
+    strategic_value: str = Field(..., min_length=5, max_length=300)
+    match_percentage: int = Field(..., ge=0, le=100)
+    synergy_analysis: str = Field(..., min_length=5, max_length=400)
+    recommended_action: Literal["Must Connect", "Strong Option", "Explore", "Pass"]
+    intro_message: str = Field(..., min_length=10, max_length=300)
+    source: Literal["synthetic"] = "synthetic"
+    model_config = ConfigDict(extra="forbid")
+
+
+class SyntheticPersonaListPayload(BaseModel):
+    profiles: List[SyntheticPersonaPayload] = Field(default_factory=list, max_length=8)
+    model_config = ConfigDict(extra="forbid")
+
+
+class ConceptCardPayload(BaseModel):
+    title: str
+    one_line: str
+    problem_summary: str
+    why_now: str
+    solution_overview: str
+    key_features: List[str]
+    target_users: str
+    user_journey: str
+    value_proposition: str
+    differentiation: str
+    business_model: str
+    future_expansion: str
+    model_config = ConfigDict(extra="forbid")
+
+
+# =============================================================================
 # TOOL SPEC & REGISTRY (JSON Schema Export for Sprint 2 / Sprint 6)
 # =============================================================================
 

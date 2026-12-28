@@ -13,26 +13,14 @@ from pydantic import ValidationError
 import redis
 
 from config import settings
-from exceptions import AuthorizationError
+from contracts.tools import ConceptCardPayload
+from exceptions import AuthorizationError, BudgetExceededError, ModelGatewayUnavailableError
 from models.idea_model import RawIdeaInput, RefinedIdea, MarketViabilityProfile, FullIdeaProfile, IdeaStructure, IdeaSearchQueries
 from security import Principal, get_current_principal, require_role
 from services.market_profiling_service import MarketProfilingService
+from services.model_gateway import ModelTier, get_model_gateway
 
 logger = logging.getLogger(__name__)
-
-# Lazy Groq client initialization
-groq_client: Optional[Any] = None
-try:
-    from groq import Groq
-
-    try:
-        api_key = os.getenv("GROQ_API_KEY")
-        if api_key:
-            groq_client = Groq(api_key=api_key)
-    except Exception:
-        logger.exception("Failed to initialize Groq client")
-except Exception:
-    logger.debug("Groq package not available at import time; endpoint will try lazy import.")
 
 router = APIRouter()
 
@@ -95,7 +83,6 @@ NOW PROCESS THE USER'S IDEA AND RETURN THE JSON:
 """
 
 # Config
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 USE_SIMPLE_PARSE_FIRST = os.getenv("USE_SIMPLE_PARSE_FIRST", "true").lower() in {"1", "true", "yes"}
 
 
@@ -412,40 +399,19 @@ CRITICAL RULES:
 Generate the JSON now:"""
 
     try:
-        global groq_client
-        if groq_client is None:
-            from groq import Groq
-            api_key = os.getenv("GROQ_API_KEY")
-            if api_key:
-                groq_client = Groq(api_key=api_key)
-        
-        if groq_client:
-            response = groq_client.chat.completions.create(
-                model=GROQ_MODEL,
-                messages=[
-                    {"role": "system", "content": "You are a Senior VC Analyst generating investor-ready Startup Concept Cards. Output only valid JSON."},
-                    {"role": "user", "content": concept_card_prompt}
-                ],
-                temperature=0.7,  # More creative for pitch writing
-                max_tokens=1500,
-            )
-            content = response.choices[0].message.content
-            content_json = _extract_json(str(content))
-            concept_card = json.loads(content_json)
-            
-            # Validate we got all 12 keys
-            required_keys = {
-                "title", "one_line", "problem_summary", "why_now", "solution_overview",
-                "key_features", "target_users", "user_journey", "value_proposition",
-                "differentiation", "business_model", "future_expansion"
-            }
-            if all(k in concept_card for k in required_keys):
-                logger.info(f"✅ Generated VC-quality concept card via LLM for: {title}")
-                return concept_card
-            else:
-                logger.warning(f"LLM concept card missing keys; falling back to heuristics")
-    except Exception as e:
-        logger.warning(f"LLM concept card generation failed ({e}); falling back to heuristics")
+        gw = get_model_gateway()
+        gw_res = gw.generate_structured_sync(
+            task_name="concept_card_generation",
+            system_prompt="You are a Senior VC Analyst generating investor-ready Startup Concept Cards.",
+            user_prompt=concept_card_prompt,
+            schema_model=ConceptCardPayload,
+            tier=ModelTier.TIER2,
+        )
+        concept_card = gw_res.parsed.model_dump()
+        logger.info(f"✅ Generated VC-quality concept card via ModelGateway ({gw_res.model_id}) for: {title}")
+        return concept_card
+    except (ModelGatewayUnavailableError, BudgetExceededError, Exception) as e:
+        logger.warning(f"ModelGateway concept card generation degraded ({e}); falling back to heuristics")
 
     # === FALLBACK: Heuristic-based generation (original logic) ===
     logger.info(f"Using heuristic concept card generation for: {title}")
@@ -588,37 +554,24 @@ def _synthesize_refined_from_text(raw: str) -> RefinedIdea:
 @router.post("/refine-idea", response_model=FullIdeaProfile)
 def refine_idea(
     raw_input: RawIdeaInput,
-    _principal: Principal = Depends(get_current_principal),
+    principal: Principal = Depends(get_current_principal),
 ) -> FullIdeaProfile:
-    """Take a raw idea, call the LLM, and return a validated RefinedIdea.
-
-    This endpoint is synchronous. It validates the LLM output strictly against the
-    RefinedIdea Pydantic model and returns HTTP 500 on errors.
-    """
-
-    global groq_client
-
-    # Basic input validation parity with SSE endpoint
+    """Take a raw idea, call ModelGateway (constrained RefinedIdea), and return FullIdeaProfile."""
     raw_text = (raw_input.raw_idea_text or "").strip()
     if len(raw_text) < 10:
         raise HTTPException(status_code=422, detail="raw_idea_text is too short to analyze")
 
-    # Optional heuristic parse to save tokens/latency
     refined: Optional[RefinedIdea] = None
-    # If tests inject an `openai` module, we prioritize exercising the LLM path
-    # to satisfy failure semantics expected by tests. Otherwise, use heuristics first.
     if USE_SIMPLE_PARSE_FIRST and ("openai" not in sys.modules):
         refined = _simple_parse_or_none(raw_input.raw_idea_text)
 
-    # Ensure Groq client only if we need to call it
     if refined is None:
-        # OpenAI compatibility path (for legacy tests/tooling that monkeypatches `openai`)
+        # Legacy test-compatibility path when tests explicitly inject a fake `openai` module
         if "openai" in sys.modules:
             try:
                 import openai  # type: ignore
-                prompt = f"{SYSTEM_PROMPT}\n\nUser Idea:\n{raw_text}\n\nProvide ONLY the JSON object, no other text:"
                 response = openai.ChatCompletion.create(
-                    model="gpt-3.5-turbo",  # model name not used in mocked tests
+                    model="mock-compat",
                     messages=[
                         {"role": "system", "content": SYSTEM_PROMPT},
                         {"role": "user", "content": f"User Idea:\n{raw_text}\n\nProvide ONLY the JSON object, no other text:"},
@@ -631,7 +584,6 @@ def refine_idea(
                 try:
                     refined = RefinedIdea.model_validate_json(content_json)
                 except Exception:
-                    # Lenient domain coercion for legacy payloads
                     data = json.loads(content_json)
                     allowed = {"Fintech", "HealthTech", "EdTech", "SaaS", "E-commerce", "ClimateTech", "Other"}
                     dom = str(data.get("core_domain", "Other")).strip().title().replace(" ", "-")
@@ -639,78 +591,26 @@ def refine_idea(
                         data["core_domain"] = "Other"
                     refined = RefinedIdea.model_validate(data)
             except Exception as e:
-                # Legacy contract expects server error on LLM failure
                 raise HTTPException(status_code=500, detail=str(e))
         else:
-            # Groq path (preferred in production)
-            if groq_client is None:
-                try:
-                    from groq import Groq
-                    try:
-                        api_key = os.getenv("GROQ_API_KEY")
-                        if not api_key:
-                            raise ValueError("GROQ_API_KEY environment variable not set")
-                        groq_client = Groq(api_key=api_key)
-                    except Exception as e:
-                        logger.exception("Failed to initialize Groq client; degrading gracefully")
-                        refined = _synthesize_refined_from_text(raw_input.raw_idea_text)
-                except Exception as e:
-                    logger.exception("Groq package is not available; degrading gracefully")
-                    refined = _synthesize_refined_from_text(raw_input.raw_idea_text)
-
-        # Call the Groq API synchronously with retry logic (if still not refined)
-        if refined is None:
-            max_retries = 3
-            retry_count = 0
-            content = None
-            last_error = None
-            while retry_count < max_retries:
-                try:
-                    prompt = f"{SYSTEM_PROMPT}\n\nUser Idea:\n{raw_input.raw_idea_text}\n\nProvide ONLY the JSON object, no other text:"
-                    response = groq_client.chat.completions.create(
-                        model=GROQ_MODEL,
-                        messages=[
-                            {"role": "system", "content": SYSTEM_PROMPT},
-                            {"role": "user", "content": f"User Idea:\n{raw_input.raw_idea_text}\n\nProvide ONLY the JSON object, no other text:"}
-                        ],
-                        temperature=0.0,
-                        max_tokens=800,
-                    )
-                    content = response.choices[0].message.content
-                    break  # Success, exit retry loop
-                except Exception as e:
-                    last_error = e
-                    retry_count += 1
-                    logger.warning(f"Groq API attempt {retry_count} failed: {e}")
-                    if retry_count < max_retries:
-                        import time
-                        time.sleep(1 * retry_count)  # Exponential backoff
-
-            if content is None:
-                logger.exception("Groq API error after all retries; degrading gracefully")
-                refined = _synthesize_refined_from_text(raw_input.raw_idea_text)
-
-        # Normalize and validate only if we actually received model content
-        if refined is None and content is not None:
+            # Primary Sprint-2 path: zero-key local/Tailscale ModelGateway with Tier-1 -> Tier-2 escalation
             try:
-                if isinstance(content, dict):
-                    content_json = json.dumps(content)
-                else:
-                    content_json = _extract_json(str(content))
-            except Exception as e:
-                logger.exception("Failed to normalize LLM content to JSON string; degrading gracefully")
+                gw = get_model_gateway()
+                gw_res = gw.generate_structured_sync(
+                    task_name="refine_idea",
+                    system_prompt=SYSTEM_PROMPT,
+                    user_prompt=f"User Idea:\n{raw_input.raw_idea_text}",
+                    schema_model=RefinedIdea,
+                    tier=ModelTier.TIER1,
+                    tenant_id=principal.tenant_id,
+                )
+                refined = gw_res.parsed
+            except (ModelGatewayUnavailableError, BudgetExceededError) as exc:
+                logger.warning(f"ModelGateway degraded during refine_idea ({exc.message}); synthesizing fallback")
                 refined = _synthesize_refined_from_text(raw_input.raw_idea_text)
-
-            # Validate and parse JSON into the Pydantic model (Pydantic v2)
-            if refined is None:
-                try:
-                    refined = RefinedIdea.model_validate_json(content_json)
-                except ValidationError as e:
-                    logger.exception("Validation error parsing LLM output into RefinedIdea; degrading gracefully")
-                    refined = _synthesize_refined_from_text(raw_input.raw_idea_text)
-                except Exception as e:
-                    logger.exception("Unexpected error parsing LLM output; degrading gracefully")
-                    refined = _synthesize_refined_from_text(raw_input.raw_idea_text)
+            except Exception as exc:
+                logger.warning(f"Unexpected refine_idea error ({exc}); synthesizing fallback")
+                refined = _synthesize_refined_from_text(raw_input.raw_idea_text)
 
     # --- Call MCP Service to get market profile ---
     try:
@@ -936,68 +836,27 @@ NOW PROCESS THE USER'S IDEA AND RETURN THE JSON:
 @router.post("/idea/crystallize", response_model=IdeaStructure)
 def crystallize_idea(
     raw_input: RawIdeaInput,
-    _principal: Principal = Depends(get_current_principal),
+    principal: Principal = Depends(get_current_principal),
 ) -> IdeaStructure:
-    """Crystallize a raw idea into a structured blueprint.
-    
-    This endpoint analyzes the user's idea and returns a structured representation
-    that powers intelligent GitHub developer matching and event discovery.
-    
-    The structure includes:
-    - refined_title: Professional name for the concept
-    - core_domain: Broad industry category
-    - target_vertical: Specific niche
-    - tech_stack: Required technologies
-    - regulatory_needs: Compliance requirements
-    - co_founder_roles: Critical roles needed
-    - search_queries: Optimized queries for GitHub and Events APIs
-    """
-    global groq_client
-    
+    """Crystallize a raw idea into a structured blueprint via ModelGateway."""
     raw_text = (raw_input.raw_idea_text or "").strip()
     if len(raw_text) < 10:
         raise HTTPException(status_code=422, detail="raw_idea_text is too short to analyze")
-    
-    # Ensure Groq client is initialized
-    if groq_client is None:
-        try:
-            from groq import Groq
-            api_key = os.getenv("GROQ_API_KEY")
-            if not api_key:
-                # Return mock/fallback structure
-                return _fallback_crystallize(raw_text)
-            groq_client = Groq(api_key=api_key)
-        except Exception as e:
-            logger.warning(f"Failed to initialize Groq client for crystallize: {e}")
-            return _fallback_crystallize(raw_text)
-    
-    # Call Groq API
+
     try:
-        response = groq_client.chat.completions.create(
-            model=GROQ_MODEL,
-            messages=[
-                {"role": "system", "content": CRYSTALLIZE_SYSTEM_PROMPT},
-                {"role": "user", "content": f"Startup Idea:\n{raw_text}\n\nProvide ONLY the JSON object:"}
-            ],
-            temperature=0.3,  # Lower temperature for more structured output
-            max_tokens=800,
+        gw = get_model_gateway()
+        res = gw.generate_structured_sync(
+            task_name="crystallize_idea",
+            system_prompt=CRYSTALLIZE_SYSTEM_PROMPT,
+            user_prompt=f"Startup Idea:\n{raw_text}",
+            schema_model=IdeaStructure,
+            tier=ModelTier.TIER1,
+            tenant_id=principal.tenant_id,
         )
-        content = response.choices[0].message.content
-        content_json = _extract_json(str(content))
-        
-        # Parse and validate
-        data = json.loads(content_json)
-        
-        # Ensure search_queries is properly structured
-        if "search_queries" not in data or not isinstance(data["search_queries"], dict):
-            data["search_queries"] = _generate_search_queries(data)
-        
-        structure = IdeaStructure.model_validate(data)
-        logger.info(f"✅ Crystallized idea: {structure.refined_title}")
-        return structure
-        
-    except Exception as e:
-        logger.warning(f"Crystallize LLM call failed ({e}); using fallback")
+        logger.info(f"✅ Crystallized idea via {res.model_id}: {res.parsed.refined_title}")
+        return res.parsed
+    except (ModelGatewayUnavailableError, BudgetExceededError, Exception) as e:
+        logger.warning(f"Crystallize degraded ({e}); using deterministic fallback")
         return _fallback_crystallize(raw_text)
 
 
@@ -1140,18 +999,11 @@ def _sse_event(payload: Dict[str, Any]) -> bytes:
 @router.get("/refine-idea/stream")
 def refine_idea_stream(
     text: str,
-    _principal: Principal = Depends(get_current_principal),
+    principal: Principal = Depends(get_current_principal),
 ):
-    """SSE streaming endpoint that emits progressive refinement updates.
-
-    Notes:
-    - EventSource only supports GET; the raw text is passed as query param `text`.
-    - Emits a sequence of events with types: status | partial | refined | market | overall | done | error
-    """
+    """SSE streaming endpoint emitting progressive refinement updates via ModelGateway."""
 
     def generator():
-        global groq_client
-        # 1) Start status
         yield _sse_event({"type": "status", "message": "starting"})
 
         raw_text = (text or "").strip()
@@ -1159,65 +1011,34 @@ def refine_idea_stream(
             yield _sse_event({"type": "error", "message": "input too short"})
             return
 
-        # 2) Heuristic quick parse (if enabled)
         refined_obj: Optional[RefinedIdea] = None
         if USE_SIMPLE_PARSE_FIRST:
             try:
                 refined_obj = _simple_parse_or_none(raw_text)
                 if refined_obj is not None:
-                    yield _sse_event({
-                        "type": "partial",
-                        "refined_idea": refined_obj.model_dump()
-                    })
+                    yield _sse_event({"type": "partial", "refined_idea": refined_obj.model_dump()})
             except Exception as e:
                 yield _sse_event({"type": "status", "message": f"heuristic parse failed: {e}"})
 
-        # 3) LLM refinement (if needed)
         if refined_obj is None:
             try:
-                if groq_client is None:
-                    from groq import Groq
-                    api_key = os.getenv("GROQ_API_KEY")
-                    if not api_key:
-                        raise RuntimeError("GROQ_API_KEY not set")
-                    groq_client = Groq(api_key=api_key)
-            except Exception as e:
-                yield _sse_event({"type": "error", "message": f"LLM init error: {e}"})
-                return
-
-            max_retries = 3
-            retry_count = 0
-            content = None
-            last_error = None
-            while retry_count < max_retries:
-                try:
-                    prompt = f"{SYSTEM_PROMPT}\n\nUser Idea:\n{raw_text}\n\nProvide ONLY the JSON object, no other text:"
-                    response = groq_client.chat.completions.create(
-                        model=GROQ_MODEL,
-                        messages=[
-                            {"role": "system", "content": SYSTEM_PROMPT},
-                            {"role": "user", "content": f"User Idea:\n{raw_text}\n\nProvide ONLY the JSON object, no other text:"},
-                        ],
-                        temperature=0.0,
-                        max_tokens=800,
-                    )
-                    content = response.choices[0].message.content
-                    break
-                except Exception as e:
-                    last_error = e
-                    retry_count += 1
-                    yield _sse_event({"type": "status", "message": f"LLM retry {retry_count}: {e}"})
-
-            if content is None:
-                yield _sse_event({"type": "error", "message": f"LLM error after {max_retries} attempts: {last_error}"})
-                return
-
-            try:
-                content_json = _extract_json(str(content)) if not isinstance(content, dict) else json.dumps(content)
-                refined_obj = RefinedIdea.model_validate_json(content_json)
+                gw = get_model_gateway()
+                gw_res = gw.generate_structured_sync(
+                    task_name="refine_idea_stream",
+                    system_prompt=SYSTEM_PROMPT,
+                    user_prompt=f"User Idea:\n{raw_text}",
+                    schema_model=RefinedIdea,
+                    tier=ModelTier.TIER1,
+                    tenant_id=principal.tenant_id,
+                )
+                refined_obj = gw_res.parsed
                 yield _sse_event({"type": "refined", "refined_idea": refined_obj.model_dump()})
-            except Exception as e:
-                yield _sse_event({"type": "error", "message": f"Parse/validate error: {e}"})
+            except (ModelGatewayUnavailableError, BudgetExceededError) as exc:
+                yield _sse_event({"type": "status", "message": f"degraded mode: {exc.message}"})
+                refined_obj = _synthesize_refined_from_text(raw_text)
+                yield _sse_event({"type": "refined", "refined_idea": refined_obj.model_dump()})
+            except Exception as exc:
+                yield _sse_event({"type": "error", "message": f"Refinement error: {exc}"})
                 return
 
         # 4) Market profile
