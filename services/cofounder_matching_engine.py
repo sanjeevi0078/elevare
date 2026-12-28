@@ -2,27 +2,8 @@
 Cofounder Matching Engine
 =========================
 
-AI-Powered matching engine that uses LLM to analyze startup ideas and find
-compatible cofounders based     except Exception as e:
-        logger.error(f"AI matching error for {candidate_profile.get('name')}: {e}")
-        candidate_name = candidate_profile.get('name', 'Unknown')
-        skills = candidate_profile.get('skills', [])
-        skills_preview = ', '.join(skills[:3]) if skills else 'various areas'
-        
-        return AIMatchResult(
-            id=str(candidate_profile.get('id', 'unknown')),
-            name=candidate_name,
-            role_type="Potential Match",
-            match_percentage=0,
-            synergy_analysis="Analysis failed. Please try again.",
-            missing_skills_filled=[],
-            recommended_action="Review",
-            intro_message=f"Hi {candidate_name}, I saw your profile and think we could collaborate. Your experience in {skills_preview} caught my attention. Let's connect!",
-            location=candidate_profile.get('location'),
-            bio=candidate_profile.get('bio'),
-            skills=skills,
-            interests=candidate_profile.get('interests', [])
-        )y analysis, not just keyword matching.
+AI-Powered matching engine that analyzes startup ideas and finds
+compatible cofounders based on synergy analysis, not just keyword matching.
 
 Core Components:
 1.  **AI Persona Analysis**: LLM generates ideal cofounder profile from idea
@@ -282,19 +263,23 @@ Return ONLY valid JSON with this EXACT structure (no other fields):
         return _local_heuristic_match(idea_context, candidate_profile)
 
 
-def get_smart_matches(idea_text: str, db: Session, top_k: int = 10, exclude_user_id: int = None) -> List[AIMatchResult]:
+def get_smart_matches(
+    idea_text: str,
+    db: Session,
+    top_k: int = 10,
+    exclude_user_id: Optional[int] = None,
+    tenant_id: Optional[str] = None,
+) -> List[AIMatchResult]:
     """
-    AI-Powered Orchestrator:
+    AI-Powered Orchestrator (tenant-scoped):
     1. Takes the refined startup idea
-    2. Fetches all user profiles from the database
-    3. Runs deep LLM analysis on each candidate
-    4. Sorts by AI-determined match percentage
-    5. Returns top_k matches with explainability
-    
-    This replaces basic keyword matching with context-aware AI matching.
+    2. Fetches active user profiles within the authorized tenant boundary
+    3. Runs analysis on each candidate
+    4. Sorts by match percentage and returns top_k matches
     """
-    # Fetch all users from database (excluding current user if specified)
-    query = select(User)
+    query = select(User).where(User.is_active.is_(True))
+    if tenant_id:
+        query = query.where(User.tenant_id == tenant_id)
     if exclude_user_id:
         query = query.where(User.id != exclude_user_id)
     all_users = db.scalars(query).all()

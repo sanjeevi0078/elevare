@@ -15,7 +15,8 @@ import redis
 
 from config import settings
 from logger import logger
-from exceptions import RedisError, IdeaNotFoundError
+from exceptions import AuthorizationError, ElevareException, RedisError, IdeaNotFoundError
+from security import Principal, assert_tenant_access, get_current_principal
 
 router = APIRouter(tags=["roadmap"])
 
@@ -439,45 +440,40 @@ Overall Confidence: {idea_profile.get('overall_confidence_score', 0.0)}/5.0
 
 
 @router.post("/generate", response_model=PersonalizedRoadmap)
-def generate_roadmap(idea_id: int, r: redis.Redis = Depends(get_redis)) -> PersonalizedRoadmap:
+def generate_roadmap(
+    idea_id: int,
+    principal: Principal = Depends(get_current_principal),
+    r: redis.Redis = Depends(get_redis),
+) -> PersonalizedRoadmap:
     """
-    Generate a personalized roadmap for a specific idea
-    
-    Args:
-        idea_id: ID of the refined idea
-        
-    Returns:
-        PersonalizedRoadmap with custom phases, timelines, and milestones
+    Generate a personalized roadmap for a specific tenant-owned idea.
     """
     try:
-        # Fetch idea from Redis
         idea_raw = r.get(f"ideas:{idea_id}")
         if not idea_raw:
             raise IdeaNotFoundError(idea_id=idea_id)
-        
+
         idea_profile = json.loads(idea_raw)
-        
-        # Check if roadmap already exists in cache
-        cached_roadmap = r.get(f"roadmap:{idea_id}")
+        assert_tenant_access(principal, idea_profile.get("tenant_id"))
+
+        cached_roadmap = r.get(f"roadmap:{principal.tenant_id}:{idea_id}")
         if cached_roadmap:
             logger.info(f"Returning cached roadmap for idea {idea_id}")
             return PersonalizedRoadmap(**json.loads(cached_roadmap))
-        
-        # Generate new roadmap
+
         logger.info(f"Generating AI roadmap for idea {idea_id}")
         roadmap = _generate_roadmap_with_groq(idea_profile)
-        
-        # Cache for 7 days
+
         r.setex(
-            f"roadmap:{idea_id}",
+            f"roadmap:{principal.tenant_id}:{idea_id}",
             7 * 24 * 60 * 60,
-            roadmap.model_dump_json()
+            roadmap.model_dump_json(),
         )
-        
+
         logger.info(f"✅ Generated {len(roadmap.phases)}-phase roadmap for '{roadmap.idea_title}'")
         return roadmap
-        
-    except IdeaNotFoundError:
+
+    except (ElevareException, HTTPException):
         raise
     except Exception as e:
         logger.error(f"Failed to generate roadmap: {e}", exc_info=True)
@@ -485,48 +481,70 @@ def generate_roadmap(idea_id: int, r: redis.Redis = Depends(get_redis)) -> Perso
 
 
 @router.get("/idea/{idea_id}", response_model=PersonalizedRoadmap)
-def get_roadmap(idea_id: int, r: redis.Redis = Depends(get_redis)) -> PersonalizedRoadmap:
-    """Get existing roadmap or generate if not exists"""
+def get_roadmap(
+    idea_id: int,
+    principal: Principal = Depends(get_current_principal),
+    r: redis.Redis = Depends(get_redis),
+) -> PersonalizedRoadmap:
+    """Get existing roadmap or generate if not exists (tenant-scoped)."""
     try:
-        # Try cache first
-        cached = r.get(f"roadmap:{idea_id}")
+        idea_raw = r.get(f"ideas:{idea_id}")
+        if not idea_raw:
+            raise IdeaNotFoundError(idea_id=idea_id)
+        idea_profile = json.loads(idea_raw)
+        assert_tenant_access(principal, idea_profile.get("tenant_id"))
+
+        cached = r.get(f"roadmap:{principal.tenant_id}:{idea_id}")
         if cached:
             return PersonalizedRoadmap(**json.loads(cached))
-        
-        # Generate if not exists
-        return generate_roadmap(idea_id, r)
-        
+
+        return generate_roadmap(idea_id, principal=principal, r=r)
+
+    except (ElevareException, HTTPException):
+        raise
     except Exception as e:
         logger.error(f"Failed to retrieve roadmap: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Failed to retrieve roadmap")
 
 
 @router.get("/user/{user_id}", response_model=List[PersonalizedRoadmap])
-def list_user_roadmaps(user_id: str, r: redis.Redis = Depends(get_redis)) -> List[PersonalizedRoadmap]:
-    """List all roadmaps for a user's ideas"""
+def list_user_roadmaps(
+    user_id: str,
+    principal: Principal = Depends(get_current_principal),
+    r: redis.Redis = Depends(get_redis),
+) -> List[PersonalizedRoadmap]:
+    """List all roadmaps for the authenticated user's ideas within their tenant."""
+    if str(principal.user_id) != str(user_id) and not principal.is_admin:
+        raise AuthorizationError(message="Cannot list roadmaps belonging to another user")
+
     try:
-        # Get all user's ideas
-        idea_ids = [int(x) for x in r.lrange("ideas:list", 0, -1)]
+        idea_ids = [
+            int(x) for x in r.lrange(f"tenant:{principal.tenant_id}:ideas:list", 0, -1)
+        ]
         roadmaps = []
-        
+
         for idea_id in idea_ids:
             idea_raw = r.get(f"ideas:{idea_id}")
             if not idea_raw:
                 continue
-                
+
             idea_data = json.loads(idea_raw)
-            if idea_data.get("user_id") != user_id:
+            if (
+                idea_data.get("tenant_id") != principal.tenant_id
+                or str(idea_data.get("user_id")) != str(user_id)
+            ):
                 continue
-            
-            # Get or generate roadmap
+
             try:
-                roadmap = get_roadmap(idea_id, r)
+                roadmap = get_roadmap(idea_id, principal=principal, r=r)
                 roadmaps.append(roadmap)
-            except:
+            except Exception:
                 continue
-        
+
         return roadmaps
-        
+
+    except (ElevareException, HTTPException):
+        raise
     except Exception as e:
         logger.error(f"Failed to list user roadmaps: {e}")
         return []

@@ -9,8 +9,9 @@ This module provides:
 """
 
 import logging
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
+from security import Principal, get_current_principal
 from services.agent_tools import ecosystem_discovery_tool  # Import our RAG tool
 
 from logger import logger
@@ -55,7 +56,10 @@ class MentorResponse(BaseModel):
 # ============================================================================
 
 @router.post("/ask", response_model=MentorResponse)
-async def ask_ai_mentor(request: MentorRequest):
+async def ask_ai_mentor(
+    request: MentorRequest,
+    principal: Principal = Depends(get_current_principal),
+):
     """
     Ask the AI Mentor a question about startups, fundraising, legal, team building, etc.
     
@@ -81,7 +85,9 @@ async def ask_ai_mentor(request: MentorRequest):
         }
     """
     try:
-        logger.info(f"🤖 AI Mentor received question: {request.question[:100]}...")
+        logger.info(
+            f"🤖 AI Mentor received question from user={principal.user_id} tenant={principal.tenant_id}: {request.question[:100]}..."
+        )
         
         # Call the RAG tool to get evidence-based answer
         answer = await ecosystem_discovery_tool.ainvoke({"query": request.question})

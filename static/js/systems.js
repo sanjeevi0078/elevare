@@ -65,7 +65,7 @@
       document.getElementById('sys-model').textContent = h.active_model || 'unknown';
     }catch{ document.getElementById('sys-model').textContent = 'error'; }
     try{
-      const s = await fetch(`${window.location.origin}/mcp/status`).then(r=>r.json());
+      const s = await fetch(`${window.location.origin}/api/v1/market-profile/status`).then(r=>r.json());
       document.getElementById('sys-mcp').textContent = s.reachable ? 'connected' : 'unavailable';
       const sub = s.reachable ? `${s.key_count} cached` : (s.error || '');
       document.getElementById('sys-mcp-sub').textContent = sub;

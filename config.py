@@ -38,11 +38,14 @@ class Settings(BaseSettings):
     WORKERS: int = Field(default=1)
     
     # ==========================================
-    # DATABASE CONFIGURATION
+    # DATABASE CONFIGURATION (PostgreSQL Only)
     # ==========================================
-    DATABASE_URL: str = Field(default="sqlite:///./elevare.db")
-    DATABASE_POOL_SIZE: int = Field(default=5)
-    DATABASE_MAX_OVERFLOW: int = Field(default=10)
+    DATABASE_URL: str = Field(
+        default="postgresql+asyncpg://elevare:elevare_secret@localhost:5432/elevare_db"
+    )
+    TEST_DATABASE_URL: Optional[str] = Field(default=None)
+    DATABASE_POOL_SIZE: int = Field(default=10)
+    DATABASE_MAX_OVERFLOW: int = Field(default=20)
     DATABASE_POOL_TIMEOUT: int = Field(default=30)
     DATABASE_POOL_RECYCLE: int = Field(default=3600)
     
@@ -61,6 +64,8 @@ class Settings(BaseSettings):
     SECRET_KEY: str = Field(default="CHANGE_THIS_IN_PRODUCTION_USE_SECURE_RANDOM_KEY")
     JWT_SECRET_KEY: str = Field(default="CHANGE_THIS_IN_PRODUCTION_USE_SECURE_RANDOM_KEY")
     JWT_ALGORITHM: str = Field(default="HS256")
+    JWT_ISSUER: str = Field(default="elevare")
+    JWT_AUDIENCE: str = Field(default="elevare-api")
     ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=30)
     REFRESH_TOKEN_EXPIRE_DAYS: int = Field(default=7)
     
@@ -189,15 +194,26 @@ class Settings(BaseSettings):
             return [origin.strip() for origin in v.split(",")]
         return v
 
+    @field_validator("DATABASE_URL")
+    @classmethod
+    def validate_postgres_database_url(cls, v: str) -> str:
+        lowered = (v or "").strip().lower()
+        if "sqlite" in lowered:
+            raise ValueError("SQLite is not supported. Configure a PostgreSQL DATABASE_URL.")
+        if not (lowered.startswith("postgresql://") or lowered.startswith("postgresql+")):
+            raise ValueError(
+                "DATABASE_URL must be a PostgreSQL connection string "
+                "(e.g., postgresql+asyncpg://user:pass@host:5432/dbname)."
+            )
+        return v
+
     @model_validator(mode='after')
     def validate_production_settings(self):
         if self.ENVIRONMENT == Environment.PRODUCTION:
-            if not self.GROQ_API_KEY:
-                raise ValueError("GROQ_API_KEY must be set in production")
-            if "CHANGE_THIS" in self.SECRET_KEY:
-                raise ValueError("SECRET_KEY must be changed in production")
-            if "CHANGE_THIS" in self.JWT_SECRET_KEY:
-                raise ValueError("JWT_SECRET_KEY must be changed in production")
+            if "CHANGE_THIS" in self.SECRET_KEY or len(self.SECRET_KEY) < 32:
+                raise ValueError("SECRET_KEY must be a secure random key (>=32 chars) in production")
+            if "CHANGE_THIS" in self.JWT_SECRET_KEY or len(self.JWT_SECRET_KEY) < 32:
+                raise ValueError("JWT_SECRET_KEY must be a secure random key (>=32 chars) in production")
         return self
     
     # ==========================================
@@ -219,6 +235,7 @@ class Settings(BaseSettings):
         env_file = ".env"
         env_file_encoding = "utf-8"
         case_sensitive = True
+        extra = "ignore"
 
 
 # Global settings instance

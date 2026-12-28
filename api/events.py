@@ -3,9 +3,11 @@ AI-Powered Event Discovery
 Uses live web search + LLM to find personalized startup events
 """
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 import logging
+
+from security import Principal, get_current_principal
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +32,10 @@ class EventRequest(BaseModel):
 
 
 @router.post("/discover")
-def discover_events(req: EventRequest):
+def discover_events(
+    req: EventRequest,
+    _principal: Principal = Depends(get_current_principal),
+):
     """
     Discover personalized startup events using live web search + AI
     

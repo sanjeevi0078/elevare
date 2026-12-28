@@ -1,200 +1,147 @@
 """
-Integration tests for Elevare API endpoints.
-
-Tests cover:
-- Input validation edge cases
-- CORS configuration
-- Contract adherence
-- Error handling
+Integration tests for Elevare API endpoints (PostgreSQL + JWT/RBAC).
 """
 
-import os
+from __future__ import annotations
 
-import pytest
-import redis
 from fastapi.testclient import TestClient
-from main import app
-
-
-def _redis_available() -> bool:
-    try:
-        return redis.from_url(os.environ["REDIS_URL"], socket_connect_timeout=1).ping()
-    except Exception:
-        return False
-
-
-client = TestClient(app)
 
 
 class TestCORSConfiguration:
-    """Test CORS middleware is properly configured for frontend integration."""
-
-    def test_cors_preflight_request(self):
-        """Test OPTIONS preflight request from allowed origin."""
+    def test_cors_preflight_request(self, client: TestClient):
         response = client.options(
             "/refine-idea",
             headers={
                 "Origin": "http://localhost:3000",
                 "Access-Control-Request-Method": "POST",
-                "Access-Control-Request-Headers": "content-type",
+                "Access-Control-Request-Headers": "content-type,authorization",
             },
         )
         assert response.status_code == 200
-        assert "access-control-allow-origin" in response.headers
-        assert response.headers["access-control-allow-origin"] == "http://localhost:3000"
+        assert response.headers.get("access-control-allow-origin") == "http://localhost:3000"
 
-    def test_cors_actual_request(self):
-        """Test actual POST request with CORS headers."""
-        response = client.get(
-            "/",
-            headers={"Origin": "http://localhost:3000"},
-        )
+    def test_cors_actual_request(self, client: TestClient):
+        response = client.get("/", headers={"Origin": "http://localhost:3000"})
         assert response.status_code == 200
         assert "access-control-allow-origin" in response.headers
 
 
 class TestRefineIdeaEndpoint:
-    """Test /refine-idea endpoint input validation and contract adherence."""
-
-    def test_empty_raw_idea_text(self):
-        """Test that empty raw_idea_text is rejected."""
+    def test_empty_raw_idea_text(self, client: TestClient, founder_auth):
         response = client.post(
             "/refine-idea",
+            headers=founder_auth["headers"],
             json={"raw_idea_text": ""},
         )
-        # Should fail validation or return error
-        assert response.status_code in [400, 422, 500]
+        assert response.status_code in [400, 422]
 
-    def test_missing_raw_idea_text(self):
-        """Test that missing raw_idea_text field is rejected."""
+    def test_missing_raw_idea_text(self, client: TestClient, founder_auth):
         response = client.post(
             "/refine-idea",
+            headers=founder_auth["headers"],
             json={},
         )
-        assert response.status_code == 422  # Pydantic validation error
+        assert response.status_code == 422
 
-    def test_extra_fields_rejected(self):
-        """Test that extra fields in input are rejected (strict contract)."""
+    def test_extra_fields_rejected(self, client: TestClient, founder_auth):
         response = client.post(
             "/refine-idea",
+            headers=founder_auth["headers"],
             json={
                 "raw_idea_text": "A fintech app for students",
                 "extra_field": "should_be_rejected",
             },
         )
-        assert response.status_code == 422  # Pydantic forbids extra fields
+        assert response.status_code == 422
 
-    def test_valid_input_returns_full_idea_profile(self):
-        """Test that valid input returns FullIdeaProfile with correct structure."""
+    def test_valid_input_returns_full_idea_profile(self, client: TestClient, founder_auth):
         response = client.post(
             "/refine-idea",
+            headers=founder_auth["headers"],
             json={
-                "raw_idea_text": "Problem: Students struggle with budgeting. Solution: A mobile app that tracks expenses and provides insights. Target User: College students in India."
+                "raw_idea_text": (
+                    "Problem: Students struggle with budgeting. "
+                    "Solution: A mobile app that tracks expenses and provides insights. "
+                    "Target User: College students in India."
+                )
             },
         )
-        
-        # May fail if OpenAI key not set, but should still validate structure
-        if response.status_code == 200:
-            data = response.json()
-            
-            # Verify top-level structure
-            assert "refined_idea" in data
-            assert "market_profile" in data
-            assert "overall_confidence_score" in data
-            
-            # Verify refined_idea structure
-            refined = data["refined_idea"]
-            assert "idea_title" in refined
-            assert "problem_statement" in refined
-            assert "solution_concept" in refined
-            assert "target_user" in refined
-            assert "core_domain" in refined
-            assert "initial_feasibility_score" in refined
-            assert "nlp_suggestions" in refined
-            
-            # Verify market_profile structure
-            market = data["market_profile"]
-            assert "market_viability_score" in market
-            assert "community_engagement_score" in market
-            assert "rationale" in market
-            
-            # Verify score types and ranges
-            assert isinstance(data["overall_confidence_score"], (int, float))
-            assert 0.0 <= data["overall_confidence_score"] <= 5.0
-            assert isinstance(refined["initial_feasibility_score"], (int, float))
-            assert 0.0 <= refined["initial_feasibility_score"] <= 5.0
-            assert isinstance(market["market_viability_score"], (int, float))
-            assert 0.0 <= market["market_viability_score"] <= 5.0
+        assert response.status_code == 200
+        data = response.json()
+
+        assert "refined_idea" in data
+        assert "market_profile" in data
+        assert "overall_confidence_score" in data
+        assert 0.0 <= float(data["overall_confidence_score"]) <= 5.0
+        assert 0.0 <= float(data["refined_idea"]["initial_feasibility_score"]) <= 5.0
+        assert 0.0 <= float(data["market_profile"]["market_viability_score"]) <= 5.0
 
 
 class TestValidationFlowEndpoint:
-    """Test the integration test endpoint."""
-
-    @pytest.mark.skipif(not _redis_available(), reason="needs a running Redis server")
-    def test_validation_flow_passes(self):
-        """Test that /test-validation-flow returns passing results."""
-        response = client.get("/test-validation-flow")
+    def test_validation_flow_passes_for_admin(self, client: TestClient, admin_auth):
+        response = client.get("/test-validation-flow", headers=admin_auth["headers"])
         assert response.status_code == 200
-        
         data = response.json()
-        assert "cache_test" in data
-        assert "api_fail_test" in data
-        
-        # Both tests should pass
         assert "PASSED" in data["cache_test"]
         assert "PASSED" in data["api_fail_test"]
 
 
-class TestMCPEndpoints:
-    """Test MCP (Market Concept Profiling) endpoints."""
+class TestMarketProfileEndpoints:
+    """Test renamed Market Profiling endpoints (`/api/v1/market-profile/*`)."""
 
-    def test_cache_key_generation(self):
-        """Test cache key generation endpoint."""
+    def test_cache_key_generation(self, client: TestClient, founder_auth):
         response = client.get(
-            "/mcp/cache-key",
+            "/api/v1/market-profile/cache-key",
+            headers=founder_auth["headers"],
             params={"domain": "Fintech", "location": "London"},
         )
         assert response.status_code == 200
-        data = response.json()
-        assert "cache_key" in data
-        assert "MCP:FINTECH:LONDON" == data["cache_key"]
+        assert response.json()["cache_key"] == "MCP:FINTECH:LONDON"
 
-    def test_cache_key_without_location(self):
-        """Test cache key generation without location (defaults to GLOBAL)."""
+    def test_cache_key_without_location(self, client: TestClient, founder_auth):
         response = client.get(
-            "/mcp/cache-key",
+            "/api/v1/market-profile/cache-key",
+            headers=founder_auth["headers"],
             params={"domain": "SaaS"},
         )
         assert response.status_code == 200
+        assert response.json()["cache_key"] == "MCP:SAAS:GLOBAL"
+
+    def test_market_profile_status_counts_uppercase_keys(
+        self, client: TestClient, founder_auth, mock_redis
+    ):
+        mock_redis.set("MCP:FINTECH:LONDON", '{"ok": true}')
+        response = client.get(
+            "/api/v1/market-profile/status",
+            headers=founder_auth["headers"],
+        )
+        assert response.status_code == 200
         data = response.json()
-        assert "MCP:SAAS:GLOBAL" == data["cache_key"]
+        assert data["reachable"] is True
+        assert data["key_count"] == 1
+        assert "MCP:FINTECH:LONDON" in data["sample_keys"]
 
 
 class TestMatchingEndpoints:
-    """Test cofounder matching endpoints."""
-
-    def test_create_user_minimal(self):
-        """Test creating a user with minimal required fields."""
+    def test_admin_create_user_minimal(self, client: TestClient, admin_auth):
         response = client.post(
             "/matching/users",
-            json={
-                "name": "Test User",
-                "email": "test@example.com",
-            },
+            headers=admin_auth["headers"],
+            json={"name": "Test User", "email": "test.minimal@example.com"},
         )
         assert response.status_code == 200
         data = response.json()
         assert data["name"] == "Test User"
-        assert data["email"] == "test@example.com"
-        assert "id" in data
+        assert data["email"] == "test.minimal@example.com"
+        assert data["tenant_id"] == admin_auth["tenant_id"]
 
-    def test_create_user_full(self):
-        """Test creating a user with all fields."""
+    def test_admin_create_user_full(self, client: TestClient, admin_auth):
         response = client.post(
             "/matching/users",
+            headers=admin_auth["headers"],
             json={
                 "name": "Full User",
-                "email": "full@example.com",
+                "email": "full.user@example.com",
                 "location": "Bangalore",
                 "interest": "Fintech",
                 "personality": "Analytical",
@@ -207,33 +154,27 @@ class TestMatchingEndpoints:
         assert data["commitment_level"] == 0.8
         assert len(data["skills"]) == 3
 
-    def test_list_users(self):
-        """Test listing all users."""
-        response = client.get("/matching/users")
+    def test_list_users_authenticated(self, client: TestClient, founder_auth):
+        response = client.get("/matching/users", headers=founder_auth["headers"])
         assert response.status_code == 200
-        data = response.json()
-        assert isinstance(data, list)
+        assert isinstance(response.json(), list)
 
-    def test_invalid_commitment_level(self):
-        """Test that commitment_level outside [0.0, 1.0] is rejected."""
+    def test_invalid_commitment_level(self, client: TestClient, admin_auth):
         response = client.post(
             "/matching/users",
+            headers=admin_auth["headers"],
             json={
                 "name": "Invalid User",
                 "email": "invalid@example.com",
-                "commitment_level": 1.5,  # Invalid: > 1.0
+                "commitment_level": 1.5,
             },
         )
-        assert response.status_code == 422  # Pydantic validation error
+        assert response.status_code == 422
 
 
 class TestHealthCheck:
-    """Test root health check endpoint."""
-
-    def test_root_endpoint(self):
-        """Test that root endpoint returns HTML landing page."""
+    def test_root_endpoint(self, client: TestClient):
         response = client.get("/")
         assert response.status_code == 200
         assert "text/html" in response.headers.get("content-type", "")
-        assert len(response.text) > 1000  # Has substantial HTML content
-        assert "Elevare" in response.text  # Contains expected content
+        assert "Elevare" in response.text

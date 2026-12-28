@@ -373,9 +373,13 @@ class CofounderMatchingEngine:
         my_embedding = self._get_user_embedding(me)
         my_skills = {s.name.lower() for s in me.skills}
         
-        # Get all other users
+        # Get all other active users within the same tenant boundary
         candidates = self.db.scalars(
-            select(User).where(User.id != user_id)
+            select(User).where(
+                User.id != user_id,
+                User.tenant_id == me.tenant_id,
+                User.is_active.is_(True),
+            )
         ).all()
         
         matches: List[MatchScore] = []
@@ -592,14 +596,18 @@ class MatchingService:
         self,
         name: str,
         email: str,
+        tenant_id: str,
+        role: str = "founder",
         location: Optional[str] = None,
         interest: Optional[str] = None,
         personality: Optional[str] = None,
         commitment_level: Optional[float] = None,
         skills: Optional[Iterable[str]] = None,
     ) -> User:
-        """Create or update a user."""
-        existing = self.db.scalar(select(User).where(User.email == email))
+        """Create or update a user within a tenant."""
+        existing = self.db.scalar(
+            select(User).where(User.email == email, User.tenant_id == tenant_id)
+        )
         if existing:
             existing.name = name or existing.name
             if location is not None:
@@ -620,6 +628,9 @@ class MatchingService:
             return existing
         
         user = User(
+            tenant_id=tenant_id,
+            role=role,
+            is_active=True,
             name=name,
             email=email,
             location=location,
@@ -634,11 +645,19 @@ class MatchingService:
         self.db.refresh(user)
         return user
     
-    def list_users(self) -> List[User]:
-        return list(self.db.scalars(select(User)).all())
+    def list_users(self, tenant_id: Optional[str] = None) -> List[User]:
+        stmt = select(User).where(User.is_active.is_(True))
+        if tenant_id is not None:
+            stmt = stmt.where(User.tenant_id == tenant_id)
+        return list(self.db.scalars(stmt).all())
     
-    def get_user(self, user_id: int) -> Optional[User]:
-        return self.db.get(User, user_id)
+    def get_user(self, user_id: int, tenant_id: Optional[str] = None) -> Optional[User]:
+        user = self.db.get(User, user_id)
+        if not user or not user.is_active:
+            return None
+        if tenant_id is not None and user.tenant_id != tenant_id:
+            return None
+        return user
     
     def _get_or_create_skill(self, name: str) -> Skill:
         name = name.strip()

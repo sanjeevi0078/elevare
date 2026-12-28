@@ -12,10 +12,10 @@ venv/
 ENV/
 env/
 
-# Database
+# Database & backups
 *.db
-*.sqlite
-*.sqlite3
+*.sqlite*
+*.bak
 
 # IDE
 .vscode/

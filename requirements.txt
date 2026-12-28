@@ -25,7 +25,7 @@ email-validator>=2.1.0  # For email validation
 langchain-groq>=0.1.0
 langchain>=0.1.0
 langgraph>=0.0.40
-langgraph-checkpoint-sqlite>=1.0.0
+langgraph-checkpoint-postgres>=2.0.0
 httpx>=0.26.0
 
 # Streaming Support
@@ -45,10 +45,10 @@ alembic>=1.13.0  # Database migrations
 redis>=5.0.0
 hiredis>=2.3.0  # Faster Redis protocol parsing
 
-# PostgreSQL Support (Production)
+# PostgreSQL Support (PostgreSQL-only persistence)
 asyncpg>=0.29.0  # Async PostgreSQL driver
-psycopg2-binary>=2.9.9  # Sync PostgreSQL driver (for Alembic)
-aiosqlite>=0.19.0  # Async SQLite driver (fallback for local dev)
+psycopg2-binary>=2.9.9  # Sync PostgreSQL driver (for Alembic & sync sessions)
+psycopg[binary]>=3.2.0  # Async/sync PostgreSQL driver for LangGraph AsyncPostgresSaver
 
 # ==========================================
 # SECURITY & AUTHENTICATION

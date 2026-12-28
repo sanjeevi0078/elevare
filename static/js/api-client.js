@@ -222,7 +222,7 @@ class ElevareAPI {
     async getMarketProfile(refinedConcept, location = null) {
         const params = new URLSearchParams({ refined_concept: refinedConcept });
         if (location) params.append('location', location);
-        return this.request(`/mcp/concept-profile?${params}`);
+        return this.request(`/api/v1/market-profile/profile?${params}`);
     }
 
     // ==========================================
@@ -479,7 +479,7 @@ class ElevareAPI {
      * Health and MCP utilities
      */
     async getHealth() { return this.request('/healthz'); }
-    async getMcpStatus() { return this.request('/mcp/status'); }
+    async getMcpStatus() { return this.request('/api/v1/market-profile/status'); }
 }
 
 // Create global API instance

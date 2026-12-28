@@ -1,28 +1,50 @@
 from __future__ import annotations
+
 from typing import List, Optional
+
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from sqlalchemy.orm import Session
 
-from config import settings
-from logger import logger
-from exceptions import DatabaseError, UserNotFoundError, ExternalServiceError
 from db.database import get_sync_db
-from models.user_models import User
+from exceptions import (
+    AuthorizationError,
+    DatabaseError,
+    ElevareException,
+    ExternalServiceError,
+    UserNotFoundError,
+)
+from logger import logger
+from security import Principal, get_current_principal, require_role
+from services.cofounder_matching_engine import get_smart_matches
 from services.matching_service import MatchingService
-from services.cofounder_matching_engine import get_smart_matches, AIMatchResult
 
 router = APIRouter(tags=["matching"])
 
+
 # --- User CRUD Models ---
 class UserCreate(BaseModel):
-    name: str
-    email: str
-    location: Optional[str] = None
-    interest: Optional[str] = None
-    personality: Optional[str] = None
+    name: str = Field(..., min_length=1, max_length=100)
+    email: EmailStr
+    location: Optional[str] = Field(default=None, max_length=120)
+    interest: Optional[str] = Field(default=None, max_length=120)
+    personality: Optional[str] = Field(default=None, max_length=50)
     commitment_level: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     skills: Optional[List[str]] = None
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class UserProfileUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    location: Optional[str] = Field(default=None, max_length=120)
+    interest: Optional[str] = Field(default=None, max_length=120)
+    personality: Optional[str] = Field(default=None, max_length=50)
+    commitment_level: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    skills: Optional[List[str]] = None
+
+    model_config = ConfigDict(extra="forbid")
+
 
 class SkillOut(BaseModel):
     id: int
@@ -30,10 +52,11 @@ class SkillOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-class UserOut(BaseModel):
+class PublicUserOut(BaseModel):
+    """Sanitized peer user profile — never leaks email PII."""
+
     id: int
     name: str
-    email: str
     location: Optional[str]
     interest: Optional[str]
     personality: Optional[str]
@@ -42,52 +65,118 @@ class UserOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class AdminUserOut(PublicUserOut):
+    """Extended user representation returned strictly to tenant admins or self."""
+
+    email: str
+    tenant_id: str
+    role: str
+
+
 class MatchOut(BaseModel):
-    user: UserOut
+    user: PublicUserOut
     score: float
 
+
 # --- User Endpoints ---
-@router.post("/users", response_model=UserOut)
-def create_user(payload: UserCreate, db: Session = Depends(get_sync_db)) -> UserOut:
+@router.post("/users", response_model=AdminUserOut)
+def create_user(
+    payload: UserCreate,
+    principal: Principal = Depends(require_role("admin")),
+    db: Session = Depends(get_sync_db),
+) -> AdminUserOut:
+    """Admin-only user provisioning strictly inside the admin's tenant."""
     svc = MatchingService(db)
     try:
         return svc.create_user(
             name=payload.name,
             email=payload.email,
+            tenant_id=principal.tenant_id,
+            role="founder",
             location=payload.location,
             interest=payload.interest,
             personality=payload.personality,
             commitment_level=payload.commitment_level,
             skills=payload.skills or [],
         )
+    except ElevareException:
+        raise
     except Exception as e:
         db.rollback()
         logger.error(f"Failed to create user: {e}", exc_info=True)
         raise DatabaseError(message="Failed to create user", original_error=e)
 
 
-@router.get("/users", response_model=List[UserOut])
-def list_users(db: Session = Depends(get_sync_db)) -> List[UserOut]:
+@router.patch("/users/me", response_model=AdminUserOut)
+def update_my_profile(
+    payload: UserProfileUpdate,
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_sync_db),
+) -> AdminUserOut:
+    """Allow an authenticated founder to update their own profile attributes."""
     svc = MatchingService(db)
-    return svc.list_users()
+    user = svc.get_user(principal.user_id, tenant_id=principal.tenant_id)
+    if not user:
+        raise UserNotFoundError(user_id=principal.user_id)
 
-@router.get("/users/{user_id}", response_model=UserOut)
-def get_user(user_id: int, db: Session = Depends(get_sync_db)) -> UserOut:
-    """Fetch a single user profile.
+    return svc.create_user(
+        name=payload.name or user.name,
+        email=user.email,
+        tenant_id=principal.tenant_id,
+        role=user.role,
+        location=payload.location if payload.location is not None else user.location,
+        interest=payload.interest if payload.interest is not None else user.interest,
+        personality=payload.personality if payload.personality is not None else user.personality,
+        commitment_level=(
+            payload.commitment_level
+            if payload.commitment_level is not None
+            else user.commitment_level
+        ),
+        skills=payload.skills,
+    )
 
-    Added to support frontend match detail modals without pulling all users.
-    """
+
+@router.get("/users", response_model=List[PublicUserOut])
+def list_users(
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_sync_db),
+) -> List[PublicUserOut]:
+    """List active profiles inside the caller's tenant without exposing email PII."""
     svc = MatchingService(db)
-    user = svc.get_user(user_id)
+    return svc.list_users(tenant_id=principal.tenant_id)
+
+
+@router.get("/users/{user_id}", response_model=PublicUserOut)
+def get_user(
+    user_id: int,
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_sync_db),
+) -> PublicUserOut:
+    """Fetch a single tenant-scoped user profile without leaking email PII."""
+    svc = MatchingService(db)
+    user = svc.get_user(user_id, tenant_id=principal.tenant_id)
     if not user:
         raise UserNotFoundError(user_id=user_id)
     return user
 
 
 @router.get("/matches/{user_id}", response_model=List[MatchOut])
-def get_matches(user_id: int, limit: int = 20, db: Session = Depends(get_sync_db)) -> List[MatchOut]:
+def get_matches(
+    user_id: int,
+    limit: int = 20,
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_sync_db),
+) -> List[MatchOut]:
+    """Return hybrid semantic+skill cofounder matches within the caller's tenant."""
+    if principal.user_id != user_id and not principal.is_admin:
+        raise AuthorizationError(message="Cannot query matches for another user")
+
     svc = MatchingService(db)
-    pairs = svc.get_matches(user_id, limit=limit)
+    target = svc.get_user(user_id, tenant_id=principal.tenant_id)
+    if not target:
+        raise UserNotFoundError(user_id=user_id)
+
+    pairs = svc.get_matches(user_id, limit=min(limit, 50))
     return [{"user": u, "score": s} for (u, s) in pairs]
 
 
@@ -96,13 +185,16 @@ def get_matches(user_id: int, limit: int = 20, db: Session = Depends(get_sync_db
 # ============================================================================
 
 class IdeaMatchRequest(BaseModel):
-    idea_text: str = Field(..., min_length=10)
-    top_k: int = Field(default=10)
-    exclude_user_id: Optional[int] = None  # Exclude current user from results
+    idea_text: str = Field(..., min_length=10, max_length=5000)
+    top_k: int = Field(default=10, ge=1, le=50)
+    exclude_user_id: Optional[int] = None
+
+    model_config = ConfigDict(extra="forbid")
 
 
 class AICofounderMatchResponse(BaseModel):
-    """Enriched Response with Real Profile Data"""
+    """Enriched Response with Real Profile Data (no email PII)."""
+
     id: str
     name: Optional[str]
     username: Optional[str] = None
@@ -110,24 +202,21 @@ class AICofounderMatchResponse(BaseModel):
     interests: List[str]
     bio: Optional[str]
     location: Optional[str]
-    
-    # AI Analysis
+
     match_percentage: float
     role_type: str
     synergy_analysis: str
     missing_skills_filled: List[str]
     recommended_action: str
     intro_message: str
-    
-    # Real Data Fields
+
     avatar_url: Optional[str] = None
     profile_url: Optional[str] = None
-    source: str  # 'local' or 'github'
+    source: str
 
 
 class HybridProfileOut(BaseModel):
-    """Unified hybrid profile including technical (GitHub/local) and synthetic personas."""
-    id: Optional[str] = None  # synthetic may omit
+    id: Optional[str] = None
     name: str
     username: Optional[str] = None
     role_type: str
@@ -143,8 +232,9 @@ class HybridProfileOut(BaseModel):
     intro_message: str
     avatar_url: Optional[str] = None
     profile_url: Optional[str] = None
-    source: str  # 'github' | 'local' | 'synthetic'
+    source: str
     missing_skills_filled: List[str] = []
+
 
 class ProfileCard(BaseModel):
     name: str
@@ -159,8 +249,10 @@ class ProfileCard(BaseModel):
     github_url: Optional[str] = None
     source: str
 
+
 class HybridProfilesEnvelope(BaseModel):
     profiles: List[ProfileCard]
+
 
 class EventOut(BaseModel):
     title: str
@@ -169,16 +261,19 @@ class EventOut(BaseModel):
     type: str
     relevance: str
 
+
 class ConnectInviteRequest(BaseModel):
     profile_name: str
     user_idea: Optional[str] = None
-    medium: Optional[str] = Field(default="internal")  # could be 'internal' | 'email' | 'github'
+    medium: Optional[str] = Field(default="internal")
+
 
 class ConnectInviteResponse(BaseModel):
     status: str
     profile_name: str
     latency_ms: int
     message_preview: Optional[str] = None
+
 
 class OutreachDraftRequest(BaseModel):
     user_role: str
@@ -187,32 +282,30 @@ class OutreachDraftRequest(BaseModel):
     profile_bio: Optional[str] = None
     user_idea: str
 
+
 class OutreachDraftResponse(BaseModel):
     draft_message: str
     tokens_used: Optional[int] = None
 
 
-
-
 @router.post("/find-cofounders", response_model=List[AICofounderMatchResponse])
-def find_cofounders_by_idea(request: IdeaMatchRequest, db: Session = Depends(get_sync_db)):
-    """
-    AI Headhunter Endpoint:
-    1. Analyzes Idea
-    2. Searches Real GitHub Users + Local DB
-    3. Returns AI-Graded Candidates (excluding the requesting user)
-    """
+def find_cofounders_by_idea(
+    request: IdeaMatchRequest,
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_sync_db),
+):
+    """Find tenant-scoped cofounders matching an idea, always excluding the caller."""
     try:
         matches = get_smart_matches(
-            request.idea_text, 
-            db, 
+            request.idea_text,
+            db,
             request.top_k,
-            exclude_user_id=request.exclude_user_id
+            exclude_user_id=principal.user_id,
+            tenant_id=principal.tenant_id,
         )
-        
-        results = []
-        for m in matches:
-            results.append(AICofounderMatchResponse(
+
+        return [
+            AICofounderMatchResponse(
                 id=m.id,
                 name=m.name,
                 username=m.username,
@@ -228,120 +321,116 @@ def find_cofounders_by_idea(request: IdeaMatchRequest, db: Session = Depends(get
                 intro_message=m.intro_message,
                 avatar_url=m.avatar_url,
                 profile_url=m.profile_url,
-                source=m.source
-            ))
-        return results
-        
+                source=m.source,
+            )
+            for m in matches
+        ]
+
+    except ElevareException:
+        raise
     except Exception as e:
         logger.error(f"Matching failed: {e}", exc_info=True)
         raise ExternalServiceError(service_name="Matching Engine", message=str(e))
 
 
 @router.post("/hybrid-profiles", response_model=HybridProfilesEnvelope)
-def get_hybrid_profiles(request: IdeaMatchRequest, db: Session = Depends(get_sync_db)) -> HybridProfilesEnvelope:
-    """Return a merged list of real technical profiles (GitHub + local DB) and synthetic business/operations/medical personas.
-
-    Steps:
-    1. Get smart technical matches (local + GitHub) via existing engine.
-    2. Harvest additional GitHub profiles directly (broad search) if technical pool < request.top_k.
-    3. Generate synthetic complementary non-technical personas.
-    4. Merge, de-duplicate by username/name, prioritize higher match percentages.
-    """
+async def get_hybrid_profiles(
+    request: IdeaMatchRequest,
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_sync_db),
+) -> HybridProfilesEnvelope:
+    """Return merged tenant-scoped technical profiles and complementary personas."""
     from services.github_profile_harvester import GitHubProfileHarvester
     from services.synthetic_profile_generator import SyntheticProfileGenerator
 
     try:
-        # 1. Existing smart matches (technical + maybe GitHub)
         technical_matches = get_smart_matches(
             request.idea_text,
             db,
             request.top_k,
-            exclude_user_id=request.exclude_user_id
+            exclude_user_id=principal.user_id,
+            tenant_id=principal.tenant_id,
         )
 
         hybrid: List[HybridProfileOut] = []
         for m in technical_matches:
-            hybrid.append(HybridProfileOut(
-                id=m.id,
-                name=m.name or m.username or "Unknown",
-                username=m.username,
-                role_type=m.role_type,
-                bio=m.bio,
-                skills=m.skills or [],
-                interests=m.interests or [],
-                top_strengths=[],
-                strategic_value=None,
-                location=m.location,
-                match_percentage=int(m.match_percentage),
-                synergy_analysis=m.synergy_analysis,
-                recommended_action=m.recommended_action,
-                intro_message=m.intro_message,
-                avatar_url=m.avatar_url,
-                profile_url=m.profile_url,
-                source=m.source,
-                missing_skills_filled=m.missing_skills_filled or []
-            ))
-
-        # 2. Direct GitHub harvest if below target
-        domain_hint = request.idea_text.split(" ")[0:5]
-        domain_hint_str = " ".join(domain_hint)
-        if len(technical_matches) < request.top_k:
-            harvester = GitHubProfileHarvester(users_limit=max(3, request.top_k - len(technical_matches)))
-            harvested = []
-            try:
-                # NOTE: harvest is async; run in loop
-                import asyncio
-                harvested = asyncio.run(harvester.harvest(request.idea_text, domain_hint_str))
-            except RuntimeError:
-                # If already in loop (e.g., called inside async context), create task differently
-                loop = asyncio.get_event_loop()
-                harvested = loop.run_until_complete(harvester.harvest(request.idea_text, domain_hint_str))
-            for h in harvested:
-                hybrid.append(HybridProfileOut(
-                    id=h.get("id"),
-                    name=h.get("name"),
-                    username=h.get("username"),
-                    role_type=h.get("role_type"),
-                    bio=h.get("bio"),
-                    skills=h.get("skills", []),
-                    interests=h.get("interests", []),
+            hybrid.append(
+                HybridProfileOut(
+                    id=m.id,
+                    name=m.name or m.username or "Unknown",
+                    username=m.username,
+                    role_type=m.role_type,
+                    bio=m.bio,
+                    skills=m.skills or [],
+                    interests=m.interests or [],
                     top_strengths=[],
                     strategic_value=None,
-                    location=h.get("location"),
-                    match_percentage=int(h.get("match_percentage", 70)),
-                    synergy_analysis=h.get("synergy_analysis", "Relevant technical alignment."),
-                    recommended_action=h.get("recommended_action", "Explore"),
-                    intro_message=h.get("intro_message", "Hi there — exploring synergy."),
-                    avatar_url=h.get("avatar_url"),
-                    profile_url=h.get("profile_url"),
-                    source=h.get("source", "github"),
-                    missing_skills_filled=h.get("missing_skills_filled", [])
-                ))
+                    location=m.location,
+                    match_percentage=int(m.match_percentage),
+                    synergy_analysis=m.synergy_analysis,
+                    recommended_action=m.recommended_action,
+                    intro_message=m.intro_message,
+                    avatar_url=m.avatar_url,
+                    profile_url=m.profile_url,
+                    source=m.source,
+                    missing_skills_filled=m.missing_skills_filled or [],
+                )
+            )
 
-        # 3. Synthetic complementary personas
+        domain_hint_str = " ".join(request.idea_text.split(" ")[0:5])
+        if len(technical_matches) < request.top_k:
+            harvester = GitHubProfileHarvester(
+                users_limit=max(3, request.top_k - len(technical_matches))
+            )
+            harvested = await harvester.harvest(request.idea_text, domain_hint_str)
+            for h in harvested:
+                hybrid.append(
+                    HybridProfileOut(
+                        id=h.get("id"),
+                        name=h.get("name"),
+                        username=h.get("username"),
+                        role_type=h.get("role_type"),
+                        bio=h.get("bio"),
+                        skills=h.get("skills", []),
+                        interests=h.get("interests", []),
+                        top_strengths=[],
+                        strategic_value=None,
+                        location=h.get("location"),
+                        match_percentage=int(h.get("match_percentage", 70)),
+                        synergy_analysis=h.get("synergy_analysis", "Relevant technical alignment."),
+                        recommended_action=h.get("recommended_action", "Explore"),
+                        intro_message=h.get("intro_message", "Hi there — exploring synergy."),
+                        avatar_url=h.get("avatar_url"),
+                        profile_url=h.get("profile_url"),
+                        source=h.get("source", "github"),
+                        missing_skills_filled=h.get("missing_skills_filled", []),
+                    )
+                )
+
         generator = SyntheticProfileGenerator(max_profiles=5)
         synthetic_profiles = generator.generate(request.idea_text, domain_hint_str)
         for s in synthetic_profiles:
-            hybrid.append(HybridProfileOut(
-                name=s.get("name"),
-                role_type=s.get("role_type"),
-                bio=s.get("bio"),
-                skills=[],
-                interests=[],
-                top_strengths=s.get("top_strengths", []),
-                strategic_value=s.get("strategic_value"),
-                location=None,
-                match_percentage=int(s.get("match_percentage", 68)),
-                synergy_analysis=s.get("synergy_analysis", "Complements technical team."),
-                recommended_action=s.get("recommended_action", "Explore"),
-                intro_message=s.get("intro_message", "Hi — potential synergy?"),
-                avatar_url=None,
-                profile_url=None,
-                source="synthetic",
-                missing_skills_filled=[]
-            ))
+            hybrid.append(
+                HybridProfileOut(
+                    name=s.get("name"),
+                    role_type=s.get("role_type"),
+                    bio=s.get("bio"),
+                    skills=[],
+                    interests=[],
+                    top_strengths=s.get("top_strengths", []),
+                    strategic_value=s.get("strategic_value"),
+                    location=None,
+                    match_percentage=int(s.get("match_percentage", 68)),
+                    synergy_analysis=s.get("synergy_analysis", "Complements technical team."),
+                    recommended_action=s.get("recommended_action", "Explore"),
+                    intro_message=s.get("intro_message", "Hi — potential synergy?"),
+                    avatar_url=None,
+                    profile_url=None,
+                    source="synthetic",
+                    missing_skills_filled=[],
+                )
+            )
 
-        # 4. De-duplicate by (username or name)
         seen = set()
         unique: List[HybridProfileOut] = []
         for p in hybrid:
@@ -351,82 +440,95 @@ def get_hybrid_profiles(request: IdeaMatchRequest, db: Session = Depends(get_syn
             seen.add(key)
             unique.append(p)
 
-        # 5. Sort by match percentage desc
         unique.sort(key=lambda x: x.match_percentage, reverse=True)
 
-        # Map to frontend schema
         profiles_payload = []
         for p in unique[: request.top_k + 5]:
-            # Determine source normalization (synthetic -> ai)
-            normalized_source = 'ai' if p.source == 'synthetic' else ('github' if p.source == 'github' else 'ai')
+            normalized_source = "ai" if p.source == "synthetic" else ("github" if p.source == "github" else "ai")
             match_score = p.match_percentage
-            must_connect = (match_score >= 90) or (p.recommended_action.lower() == 'must connect')
-            # Merge skills + strengths (avoid duplicates)
+            must_connect = (match_score >= 90) or (p.recommended_action.lower() == "must connect")
             combined_skills = []
-            for s in (p.skills or []) + (p.top_strengths if hasattr(p, 'top_strengths') else []):
+            for s in (p.skills or []) + (p.top_strengths or []):
                 if s and s not in combined_skills:
                     combined_skills.append(s)
-            profiles_payload.append(ProfileCard(
-                name=p.name,
-                role=p.role_type,
-                location=p.location,
-                bio=p.bio,
-                image=p.avatar_url or (f"https://ui-avatars.com/api/?name={p.name.replace(' ', '+')}&background=random" if p.name else None),
-                match_score=match_score,
-                must_connect=must_connect,
-                match_reason=p.synergy_analysis,
-                skills=combined_skills,
-                github_url=p.profile_url if p.source == 'github' else None,
-                source=normalized_source
-            ))
+            profiles_payload.append(
+                ProfileCard(
+                    name=p.name,
+                    role=p.role_type,
+                    location=p.location,
+                    bio=p.bio,
+                    image=p.avatar_url
+                    or (
+                        f"https://ui-avatars.com/api/?name={p.name.replace(' ', '+')}&background=random"
+                        if p.name
+                        else None
+                    ),
+                    match_score=match_score,
+                    must_connect=must_connect,
+                    match_reason=p.synergy_analysis,
+                    skills=combined_skills,
+                    github_url=p.profile_url if p.source == "github" else None,
+                    source=normalized_source,
+                )
+            )
 
         return HybridProfilesEnvelope(profiles=profiles_payload)
+    except ElevareException:
+        raise
     except Exception as e:
         logger.error(f"Hybrid profile generation failed: {e}", exc_info=True)
         raise ExternalServiceError(service_name="HybridMatching", message=str(e))
 
 
 class EventScoutRequest(BaseModel):
-    idea_text: str = Field(..., min_length=8)
+    idea_text: str = Field(..., min_length=8, max_length=2000)
+
 
 @router.post("/event-scout", response_model=List[EventOut])
-async def event_scout(request: EventScoutRequest) -> List[EventOut]:
-    """Asynchronously generate context-aware upcoming events aligned to founder idea.
-
-    Returns list of events with keys: title, date, location, type, relevance.
-    """
+async def event_scout(
+    request: EventScoutRequest,
+    _principal: Principal = Depends(get_current_principal),
+) -> List[EventOut]:
+    """Generate context-aware event suggestions aligned to founder idea."""
     try:
         from services.event_scout_async import AsyncEventScout
+
         scout = AsyncEventScout()
         events = await scout.generate(request.idea_text)
-        # Pydantic validation via EventOut
         return [EventOut(**e) for e in events]
     except Exception as e:
         logger.error(f"Event scout failed: {e}", exc_info=True)
         return []
 
+
 @router.post("/connect-invite", response_model=ConnectInviteResponse)
-def connect_invite(req: ConnectInviteRequest) -> ConnectInviteResponse:
-    """Simulate sending a connection invite with small artificial latency.
-    Frontend can call this to make the Connect button feel "alive".
-    """
-    import random, time
-    start = time.time()
-    # Simulated processing delay (jitter)
-    time.sleep(random.uniform(0.4, 0.9))
-    latency = int((time.time() - start) * 1000)
+def connect_invite(
+    req: ConnectInviteRequest,
+    _principal: Principal = Depends(get_current_principal),
+) -> ConnectInviteResponse:
+    """Create a connection invite preview without artificial blocking sleep."""
     preview = None
     if req.user_idea:
-        preview = f"Hi {req.profile_name.split()[0]}, building something around '{req.user_idea[:60]}...' — would love to connect."[:160]
-    return ConnectInviteResponse(status="sent", profile_name=req.profile_name, latency_ms=latency, message_preview=preview)
+        preview = (
+            f"Hi {req.profile_name.split()[0]}, building something around '{req.user_idea[:60]}...' — would love to connect."
+        )[:160]
+    return ConnectInviteResponse(
+        status="sent",
+        profile_name=req.profile_name,
+        latency_ms=1,
+        message_preview=preview,
+    )
+
 
 @router.post("/outreach-draft", response_model=OutreachDraftResponse)
-def outreach_draft(req: OutreachDraftRequest) -> OutreachDraftResponse:
-    """Generate a short (<=240 chars) personalized outreach draft using Groq.
-    Falls back to deterministic template if rate-limited or error occurs.
-    """
-    import os, json
-    from groq import Groq  # type: ignore
+def outreach_draft(
+    req: OutreachDraftRequest,
+    _principal: Principal = Depends(get_current_principal),
+) -> OutreachDraftResponse:
+    """Generate a short (<=240 chars) personalized outreach draft."""
+    import os
+    from groq import Groq
+
     api_key = os.getenv("GROQ_API_KEY")
     fallback = (
         f"Hi {req.profile_name.split()[0]}, your {req.profile_role.lower()} background aligns with our {req.user_role.lower()} driven approach to '{req.user_idea[:50]}'. Open to a quick chat?"
@@ -449,17 +551,14 @@ Return ONLY the message text, no quotes.
             model="llama-3.3-70b-versatile",
             messages=[{"role": "user", "content": prompt}],
             temperature=0.4,
-            max_tokens=120
+            max_tokens=120,
         )
         msg = completion.choices[0].message.content.strip()
         if len(msg) > 240:
             msg = msg[:237] + "..."
-        usage = getattr(completion, 'usage', None)
-        tokens_used = None
-        if usage and hasattr(usage, 'total_tokens'):
-            tokens_used = usage.total_tokens
+        usage = getattr(completion, "usage", None)
+        tokens_used = getattr(usage, "total_tokens", None) if usage else None
         return OutreachDraftResponse(draft_message=msg, tokens_used=tokens_used)
     except Exception as e:
         logger.warning(f"Outreach draft fallback due to error: {e}")
         return OutreachDraftResponse(draft_message=fallback)
-

@@ -26,7 +26,7 @@ from fastapi.templating import Jinja2Templates
 
 # API routers
 from api.validation import router as validation_router
-from api.mcp import router as mcp_router
+from api.market_profile import router as market_profile_router
 from api.matching import router as matching_router
 from api.ideas import router as ideas_router
 from api.agent import router as agent_router
@@ -53,32 +53,26 @@ async def lifespan(app: FastAPI):
     logger.info(f"📊 Environment: {settings.ENVIRONMENT.value}")
     logger.info(f"🔧 Debug Mode: {settings.DEBUG}")
     
-    # Initialize database
+    # Verify PostgreSQL connectivity (Alembic owns schema migrations in production)
+    from sqlalchemy import text
     from db.database import Base, engine
-    from models.user_models import User, Skill
-    
+    from models.user_models import Skill, Tenant, User  # noqa: F401
+
     try:
-        # In test mode, drop all tables first for clean state
-        if settings.is_testing or os.getenv("PYTEST_CURRENT_TEST"):
-            logger.info("Test mode detected - dropping all tables")
-            try:
-                Base.metadata.drop_all(bind=engine)
-            except Exception as e:
-                logger.warning(f"Could not drop tables: {e}")
-        
-        # Create all tables
-        logger.info("Creating database tables...")
-        Base.metadata.create_all(bind=engine)
-        logger.info("✅ Database initialized successfully")
-        
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        if not settings.is_production:
+            # Convenience bootstrap for local dev/testing; production relies strictly on `alembic upgrade head`
+            Base.metadata.create_all(bind=engine)
+        logger.info("✅ PostgreSQL database verified successfully")
     except Exception as e:
-        logger.error(f"❌ Database initialization failed: {e}", exc_info=True)
+        logger.error(f"❌ PostgreSQL verification failed: {e}", exc_info=True)
         if settings.is_production:
             raise
-    
+
     # Initialize Redis connection
     try:
-        from services.mcp_service import get_redis_client
+        from services.market_profiling_service import get_redis_client
         redis_client = get_redis_client()
         redis_client.ping()
         logger.info("✅ Redis connection established")
@@ -104,6 +98,7 @@ async def lifespan(app: FastAPI):
     
     # Cleanup Redis
     try:
+        from services.market_profiling_service import get_redis_client
         redis_client = get_redis_client()
         redis_client.close()
         logger.info("✅ Redis connection closed")
@@ -142,7 +137,7 @@ def create_application() -> FastAPI:
     # Mount API routers
     app.include_router(auth_router, prefix="/api/v1", tags=["Authentication"])
     app.include_router(validation_router, tags=["Validation"])
-    app.include_router(mcp_router, tags=["MCP Service"])
+    app.include_router(market_profile_router, prefix="/api/v1", tags=["Market Profiling"])
     app.include_router(matching_router, prefix="/matching", tags=["Cofounder Matching"])
     app.include_router(ideas_router, prefix="/ideas", tags=["Ideas"])
     app.include_router(roadmap_router, prefix="/roadmap", tags=["Roadmap"])

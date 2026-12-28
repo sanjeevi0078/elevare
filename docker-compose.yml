@@ -24,7 +24,7 @@ services:
     environment:
       - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
       - REDIS_URL=redis://redis:6379/0
-      - ENVIRONMENT=development
+      - ENVIRONMENT=${ENVIRONMENT:-development}
     depends_on:
       db:
         condition: service_healthy
@@ -36,10 +36,10 @@ services:
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------
-  # Database (PostgreSQL)
+  # Database (PostgreSQL + pgvector)
   # ---------------------------------------------------------------------------
   db:
-    image: postgres:15-alpine
+    image: pgvector/pgvector:pg16
     container_name: elevare-postgres
     environment:
       POSTGRES_USER: ${POSTGRES_USER}

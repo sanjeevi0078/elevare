@@ -222,7 +222,9 @@ class KnowledgeBaseService:
     # DOCUMENT INGESTION
     # -------------------------------------------------------------------------
     
-    async def ingest_document(self, file: UploadFile) -> IngestionResult:
+    async def ingest_document(
+        self, file: UploadFile, tenant_id: str = "global"
+    ) -> IngestionResult:
         """
         Ingest a document into the knowledge base.
         
@@ -288,6 +290,7 @@ class KnowledgeBaseService:
                 doc = Document(
                     page_content=chunk,
                     metadata={
+                        "tenant_id": tenant_id,
                         "source": filename,
                         "document_id": doc_id,
                         "chunk_index": i,
@@ -337,7 +340,9 @@ class KnowledgeBaseService:
                 message=f"Ingestion failed: {str(e)}"
             )
     
-    def ingest_text(self, text: str, source_name: str = "manual_input") -> IngestionResult:
+    def ingest_text(
+        self, text: str, source_name: str = "manual_input", tenant_id: str = "global"
+    ) -> IngestionResult:
         """
         Ingest raw text directly into the knowledge base.
         
@@ -367,6 +372,7 @@ class KnowledgeBaseService:
                 doc = Document(
                     page_content=chunk,
                     metadata={
+                        "tenant_id": tenant_id,
                         "source": source_name,
                         "document_id": doc_id,
                         "chunk_index": i,
@@ -486,13 +492,16 @@ class KnowledgeBaseService:
         except Exception as e:
             return {"error": str(e)}
     
-    def delete_document(self, document_id: str) -> bool:
-        """Delete all chunks associated with a document ID."""
+    def delete_document(
+        self, document_id: str, tenant_id: Optional[str] = None
+    ) -> bool:
+        """Delete all chunks associated with a document ID (tenant-scoped when provided)."""
         try:
-            self.vector_store._collection.delete(
-                where={"document_id": document_id}
-            )
-            logger.info(f"🗑️ Deleted document: {document_id}")
+            where_filter: Dict[str, Any] = {"document_id": document_id}
+            if tenant_id is not None:
+                where_filter = {"$and": [{"document_id": document_id}, {"tenant_id": tenant_id}]}
+            self.vector_store._collection.delete(where=where_filter)
+            logger.info(f"🗑️ Deleted document: {document_id} (tenant={tenant_id})")
             return True
         except Exception as e:
             logger.error(f"Failed to delete document {document_id}: {e}")

@@ -11,11 +11,25 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.11", "3.12"]
 
     services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: elevare
+          POSTGRES_PASSWORD: elevare_test_password
+          POSTGRES_DB: elevare_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U elevare -d elevare_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
       redis:
-        image: redis
+        image: redis:7-alpine
         ports:
           - 6379:6379
         options: >-
@@ -38,15 +52,30 @@ jobs:
         if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
         pip install pytest pytest-mock httpx
 
+    - name: Run Alembic Migrations
+      env:
+        DATABASE_URL: postgresql+asyncpg://elevare:elevare_test_password@localhost:5432/elevare_test
+        TEST_DATABASE_URL: postgresql+asyncpg://elevare:elevare_test_password@localhost:5432/elevare_test
+        ENVIRONMENT: testing
+        JWT_SECRET_KEY: ci-test-jwt-secret-key-32-bytes-minimum
+        SECRET_KEY: ci-test-app-secret-key-32-bytes-minimum
+      run: |
+        export PYTHONPATH=.
+        alembic upgrade head
+
     - name: Run Tests
       env:
-        USE_SQLITE: "true"
+        DATABASE_URL: postgresql+asyncpg://elevare:elevare_test_password@localhost:5432/elevare_test
+        TEST_DATABASE_URL: postgresql+asyncpg://elevare:elevare_test_password@localhost:5432/elevare_test
         REDIS_URL: redis://localhost:6379/0
+        ENVIRONMENT: testing
         TESTING: "True"
+        JWT_SECRET_KEY: ci-test-jwt-secret-key-32-bytes-minimum
+        SECRET_KEY: ci-test-app-secret-key-32-bytes-minimum
         GROQ_API_KEY: mock_key
         GITHUB_TOKEN: mock_token
         SERPAPI_API_KEY: mock_key
         USE_SIMPLE_PARSE_FIRST: "false"
       run: |
         export PYTHONPATH=.
-        pytest tests/ -q
+        pytest tests/ -v

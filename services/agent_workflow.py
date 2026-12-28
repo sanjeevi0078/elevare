@@ -11,6 +11,7 @@ This module implements a state machine that coordinates specialized agents to pr
 
 import os
 import json
+from datetime import datetime, timezone
 from typing import TypedDict, Annotated, List, Literal
 from operator import add
 
@@ -18,7 +19,6 @@ from langchain_groq import ChatGroq
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, SystemMessage
 from langgraph.graph import StateGraph, END
 from langgraph.prebuilt import ToolNode
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from services.agent_tools import (
     ALL_TOOLS,
@@ -81,9 +81,11 @@ class AgentState(TypedDict):
     This state flows through the entire graph, accumulating information
     as each agent adds its analysis.
     """
-    # Input
+    # Input & Tenant Context
     raw_idea: str
-    team_id: str  # Phase 4: Team identifier for collaboration
+    tenant_id: str  # Multi-tenant isolation boundary
+    actor_id: int   # Verified JWT user_id
+    team_id: str    # Tenant-scoped collaboration room identifier
     
     # Communication & Memory
     messages: Annotated[List[BaseMessage], add]
@@ -197,6 +199,27 @@ async def idea_validation_node(state: AgentState) -> dict:
     }
 
 
+def _extract_refined_concept(state: AgentState) -> dict:
+    """Safely extract nested `refined_concept` / `refined_idea` fields from state."""
+    vp = state.get("validation_profile") or {}
+    nested = vp.get("refined_concept") or vp.get("refined_idea") or {}
+    if isinstance(nested, dict) and nested:
+        return nested
+    return vp if isinstance(vp, dict) else {}
+
+
+def _extract_domain(state: AgentState) -> str:
+    """Extract primary domain without silently forcing everything to 'SaaS'."""
+    refined = _extract_refined_concept(state)
+    domain = refined.get("core_domain") or refined.get("domain")
+    if domain:
+        return str(domain)
+    dims_domain = state.get("domain") or []
+    if isinstance(dims_domain, list) and dims_domain:
+        return str(dims_domain[0])
+    return "Other"
+
+
 async def dimensional_analysis_node(state: AgentState) -> dict:
     """
     Agent node for dimensional analysis of the startup idea.
@@ -208,13 +231,21 @@ async def dimensional_analysis_node(state: AgentState) -> dict:
     4. Returns structured dimensional data
     """
     from services.dimensional_analyzer import DimensionalAnalyzer
-    
-    # Build context for dimensional analysis
+
+    refined = _extract_refined_concept(state)
+
+    # Build context for dimensional analysis from normalized nested refined_concept
     idea_context = {
-        'raw_idea': state.get('raw_idea', ''),
-        'validation_profile': state.get('validation_profile', {}),
-        'problem_statement': state.get('validation_profile', {}).get('problem_statement', ''),
-        'solution_concept': state.get('validation_profile', {}).get('solution_concept', '')
+        "raw_idea": state.get("raw_idea", ""),
+        "validation_profile": {
+            **(state.get("validation_profile") or {}),
+            "problem_statement": refined.get("problem_statement", ""),
+            "solution_concept": refined.get("solution_concept", ""),
+            "target_user": refined.get("target_user", ""),
+            "domain": _extract_domain(state),
+        },
+        "problem_statement": refined.get("problem_statement", ""),
+        "solution_concept": refined.get("solution_concept", ""),
     }
     
     # Initialize analyzer and perform analysis
@@ -251,8 +282,8 @@ async def team_building_node(state: AgentState) -> dict:
     """
     await notify_team(state, "Starting team building analysis...")
     
-    # Extract domain from validation profile
-    domain = state.get("validation_profile", {}).get("domain", "SaaS")
+    # Extract domain from normalized validation profile / dimensional analysis
+    domain = _extract_domain(state)
     try:
         model_with_tools = get_model_with_tools()
         system_msg = SystemMessage(content="""You are an expert team builder.
@@ -293,8 +324,8 @@ async def funding_analysis_node(state: AgentState) -> dict:
     """
     await notify_team(state, "Analyzing funding opportunities...")
 
-    domain = state.get("validation_profile", {}).get("domain", "SaaS")
-    stage = state.get("validation_profile", {}).get("stage", "pre-seed")
+    domain = _extract_domain(state)
+    stage = (state.get("validation_profile") or {}).get("stage", "pre-seed")
     
     model_with_tools = None
     
@@ -339,8 +370,9 @@ async def legal_compliance_node(state: AgentState) -> dict:
     3. Searches knowledge base for legal compliance best practices
     4. Returns comprehensive legal checklist
     """
-    domain = state.get("validation_profile", {}).get("domain", "SaaS")
-    location = "United States"  # Could be extracted from user profile in production
+    domain = _extract_domain(state)
+    refined = _extract_refined_concept(state)
+    location = refined.get("suggested_location") or "United States"
     
     model_with_tools = None
     
@@ -402,7 +434,11 @@ async def final_report_node(state: AgentState) -> dict:
     - Problem Clarity: {dimensions.get('problem_clarity', 0):.2f}
     - Problem Significance: {dimensions.get('problem_significance', 0):.2f}
     - Solution Specificity: {dimensions.get('solution_specificity', 0):.2f}
-    - Technical
+    - Technical Complexity: {dimensions.get('technical_complexity', 'medium')}
+    - Market Validation: {dimensions.get('market_validation', 0):.2f}
+    - Technical Viability: {dimensions.get('technical_viability', 0):.2f}
+    - Differentiation: {dimensions.get('differentiation', 0):.2f}
+    - Scalability: {dimensions.get('scalability', 0):.2f}
     
     **Funding Analysis:**
     {state.get('funding_report', 'Not yet analyzed')}
@@ -459,9 +495,10 @@ async def final_report_node(state: AgentState) -> dict:
     try:
         await send_team_notification.ainvoke({
             "team_id": team_id,
-            "message": f"✅ Your Startup Readiness Report is complete! "
-                      f"View the comprehensive analysis with scores for validation, "
-                      f"team building, funding strategy, and legal compliance."
+            "message": "✅ Your Startup Readiness Report is complete! "
+                      "View the comprehensive analysis with scores for validation, "
+                      "team building, funding strategy, and legal compliance.",
+            "idempotency_key": f"report-notify-{team_id}-{abs(hash(state['raw_idea']))}",
         })
     except Exception as e:
         # Log error but don't fail the workflow
@@ -481,8 +518,9 @@ async def notify_team(state: AgentState, message: str):
         notification = json.dumps({
             "type": "agent_notification",
             "message": message,
-            "timestamp": "now", # Should be real timestamp
-            "team_id": team_id
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "team_id": team_id,
+            "tenant_id": state.get("tenant_id", "default"),
         })
         await manager.broadcast_message(notification, team_id)
 

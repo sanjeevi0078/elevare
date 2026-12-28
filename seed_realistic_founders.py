@@ -1,18 +1,14 @@
 """
-Seed realistic cofounder profiles for better matching diversity
-Run this to populate database with 20+ realistic startup founders
+Seed realistic cofounder profiles for better matching diversity (PostgreSQL only).
+Run after `alembic upgrade head`.
 """
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from models.user_models import User, Skill, Base
+import uuid
+from db.database import SessionLocal
+from models.user_models import Skill, Tenant, User
 from services.auth_service import AuthService
-import random
 
-# Database setup
-engine = create_engine('sqlite:///elevare.db')
-Base.metadata.create_all(engine)
-Session = sessionmaker(bind=engine)
-db = Session()
+DEFAULT_SEED_TENANT_ID = "00000000-0000-0000-0000-000000000001"
+db = SessionLocal()
 
 # Realistic founder profiles with diverse backgrounds
 realistic_founders = [
@@ -250,29 +246,33 @@ realistic_founders = [
 ]
 
 def seed_realistic_founders():
-    """Seed database with diverse, realistic founder profiles"""
-    from passlib.context import CryptContext
-    pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-    
-    print("🌱 Seeding realistic founder profiles...")
-    
+    """Seed PostgreSQL database with diverse, realistic founder profiles."""
+    print("🌱 Seeding realistic founder profiles into PostgreSQL...")
+
+    tenant = db.get(Tenant, DEFAULT_SEED_TENANT_ID)
+    if not tenant:
+        tenant = Tenant(id=DEFAULT_SEED_TENANT_ID, name="Default Workspace", slug="default")
+        db.add(tenant)
+        db.commit()
+
     for i, founder in enumerate(realistic_founders, 1):
         try:
-            # Check if user already exists
             existing = db.query(User).filter(User.email == founder["email"]).first()
             if existing:
                 print(f"⏭️  {i}. {founder['name']} already exists, skipping...")
                 continue
-            
-            # Create user
+
             user = User(
+                tenant_id=tenant.id,
+                role="founder",
+                is_active=True,
                 name=founder["name"],
                 email=founder["email"],
                 location=founder["location"],
                 interest=founder["interest"],
                 personality=founder["personality"],
                 commitment_level=founder["commitment_level"],
-                hashed_password=pwd_context.hash(founder["password"])
+                hashed_password=AuthService.get_password_hash(founder["password"]),
             )
             
             # Add optional fields

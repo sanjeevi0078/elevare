@@ -6,14 +6,17 @@ import re
 from typing import Any, Optional, Dict
 import sys
 
-from fastapi import APIRouter, HTTPException, FastAPI
+from fastapi import APIRouter, Depends, HTTPException, FastAPI
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 
 import redis
 
+from config import settings
+from exceptions import AuthorizationError
 from models.idea_model import RawIdeaInput, RefinedIdea, MarketViabilityProfile, FullIdeaProfile, IdeaStructure, IdeaSearchQueries
-from services.mcp_service import MarketProfilingService
+from security import Principal, get_current_principal, require_role
+from services.market_profiling_service import MarketProfilingService
 
 logger = logging.getLogger(__name__)
 
@@ -583,7 +586,10 @@ def _synthesize_refined_from_text(raw: str) -> RefinedIdea:
 
 
 @router.post("/refine-idea", response_model=FullIdeaProfile)
-def refine_idea(raw_input: RawIdeaInput) -> FullIdeaProfile:
+def refine_idea(
+    raw_input: RawIdeaInput,
+    _principal: Principal = Depends(get_current_principal),
+) -> FullIdeaProfile:
     """Take a raw idea, call the LLM, and return a validated RefinedIdea.
 
     This endpoint is synchronous. It validates the LLM output strictly against the
@@ -928,7 +934,10 @@ NOW PROCESS THE USER'S IDEA AND RETURN THE JSON:
 
 
 @router.post("/idea/crystallize", response_model=IdeaStructure)
-def crystallize_idea(raw_input: RawIdeaInput) -> IdeaStructure:
+def crystallize_idea(
+    raw_input: RawIdeaInput,
+    _principal: Principal = Depends(get_current_principal),
+) -> IdeaStructure:
     """Crystallize a raw idea into a structured blueprint.
     
     This endpoint analyzes the user's idea and returns a structured representation
@@ -1129,7 +1138,10 @@ def _sse_event(payload: Dict[str, Any]) -> bytes:
 
 
 @router.get("/refine-idea/stream")
-def refine_idea_stream(text: str):
+def refine_idea_stream(
+    text: str,
+    _principal: Principal = Depends(get_current_principal),
+):
     """SSE streaming endpoint that emits progressive refinement updates.
 
     Notes:
@@ -1253,11 +1265,12 @@ __all__ = ["router", "app"]
 
 
 @router.get("/test-validation-flow", response_model=Dict[str, Any])
-def test_validation_flow() -> Dict[str, Any]:
-    """Integration test route for Market Fencing (cache) and graceful degradation.
-
-    Returns a small JSON summary indicating whether each scenario passed.
-    """
+def test_validation_flow(
+    _principal: Principal = Depends(require_role("admin")),
+) -> Dict[str, Any]:
+    """Integration test route for Market Fencing (cache) and graceful degradation (admin + non-prod only)."""
+    if settings.is_production:
+        raise AuthorizationError(message="Diagnostic endpoint is disabled in production")
     results: Dict[str, Any] = {}
 
     # Scenario 1: Cache hit verification
