@@ -298,6 +298,14 @@ class KnowledgeQueryOutput(BaseModel):
     query: str
     answer: str
     citations: List[ChunkCitation] = Field(default_factory=list)
+    citations_verified: bool = Field(
+        default=True,
+        description="False when the model cited ids outside the tenant-authorized retrieval set.",
+    )
+    invalid_citations: List[str] = Field(
+        default_factory=list,
+        description="Fabricated or cross-tenant citation ids stripped from the answer.",
+    )
     model_config = ConfigDict(extra="forbid")
 
 

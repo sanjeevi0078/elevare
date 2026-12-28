@@ -14,6 +14,11 @@ class Environment(str, Enum):
     TESTING = "testing"
 
 
+# Width of the pgvector `embedding_vec` columns created by migration 20261228_03.
+# Keep in sync with that migration; see the EMBEDDING_DIM note inside Settings.
+PGVECTOR_SCHEMA_DIM = 384
+
+
 class Settings(BaseSettings):
     """Application settings with strict PostgreSQL & air-gapped local LLM defaults."""
 
@@ -124,8 +129,36 @@ class Settings(BaseSettings):
     # Optional PII-scrubbed Qwen3 chat JSONL trajectory capture for mlx_lm.lora fine-tuning
     TRAJECTORY_CAPTURE_PATH: Optional[str] = Field(default=None)
 
-    # Stage 1 Matching Embedding Mode (lexical = true 0-GB air-gapped TF-IDF + Jaccard)
-    EMBEDDING_MODE: Literal["lexical", "sentence_transformers"] = Field(default="lexical")
+    # Stage 1 Matching & Hybrid RAG Embedding / Reranking / Context Budgets
+    # ("lexical" and "hashed" run 100% air-gapped with 0-GB model footprint)
+    EMBEDDING_MODE: Literal["lexical", "hashed", "openai_compatible", "sentence_transformers"] = Field(
+        default="lexical"
+    )
+    # EMBEDDING_DIM <-> SCHEMA COUPLING
+    # Migration 20261228_03 creates pgvector columns as `vector(384)` (== PGVECTOR_SCHEMA_DIM)
+    # whenever the `vector` extension is available (Docker/CI `pgvector/pgvector` image).
+    # Changing EMBEDDING_DIM on such a database REQUIRES a new Alembic migration that alters
+    # `knowledge_chunks.embedding_vec` / `episodic_memories.embedding_vec` to `vector(<new dim>)`,
+    # rebuilds the HNSW indexes, and re-embeds existing rows. `HybridRetriever` checks this at
+    # first use and raises `EmbeddingDimensionMismatchError` instead of silently failing casts.
+    # Databases WITHOUT pgvector use `DOUBLE PRECISION[]` only and accept any dimension, but
+    # mixing dimensions across re-ingests still breaks cosine scoring: re-embed after a change.
+    EMBEDDING_DIM: int = Field(
+        default=384,
+        ge=32,
+        le=4096,
+        description=(
+            "Dense embedding width. Must equal the pgvector column width (PGVECTOR_SCHEMA_DIM=384) "
+            "when pgvector is enabled; changing it requires a schema migration + re-embedding."
+        ),
+    )
+    EMBEDDING_MODEL: str = Field(default="text-embedding-local")
+    RERANKER_MODE: Literal["lexical_proximity", "cross_encoder"] = Field(
+        default="lexical_proximity"
+    )
+    HYBRID_RRF_K: int = Field(default=60, ge=1, le=1000)
+    ARTIFACT_EXTERNALIZE_THRESHOLD_BYTES: int = Field(default=2048, ge=128, le=1_048_576)
+    CONTEXT_MAX_TOKENS: int = Field(default=6000, ge=256, le=200_000)
 
     # ==========================================
     # OPTIONAL EXTERNAL INTEGRATIONS

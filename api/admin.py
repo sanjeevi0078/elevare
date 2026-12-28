@@ -3,7 +3,9 @@ Admin API - Knowledge Base Management (Admin RBAC + Tenant Scoped)
 
 All endpoints strictly require `role == "admin"` via `require_role("admin")`.
 Uploads enforce `settings.UPLOAD_MAX_SIZE_MB` and tag ingested chunks with
-`principal.tenant_id`.
+`principal.tenant_id`. Storage is PostgreSQL hybrid memory (tsvector + dense
+embeddings); every read, delete, quarantine toggle and purge is tenant-scoped, and
+`clear` can only ever wipe the caller's own tenant.
 """
 
 from __future__ import annotations
@@ -13,8 +15,10 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.orm import Session
 
 from config import settings
+from db.database import get_sync_db
 from security import Principal, require_role
 from services.knowledge_base import IngestionResult, KnowledgeBaseService, QueryResult
 
@@ -50,13 +54,20 @@ class KnowledgeQueryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class QuarantineRequest(BaseModel):
+    """Toggle quarantine for a document and all of its chunks."""
+
+    quarantined: bool = Field(..., description="True to quarantine, False to release")
+    model_config = ConfigDict(extra="forbid")
+
+
 # ============================================================================
 # DEPENDENCIES
 # ============================================================================
 
-def get_knowledge_service() -> KnowledgeBaseService:
-    """Dependency to get the knowledge base service singleton."""
-    return KnowledgeBaseService()
+def get_knowledge_service(db: Session = Depends(get_sync_db)) -> KnowledgeBaseService:
+    """Request-scoped knowledge base service bound to the request's PostgreSQL session."""
+    return KnowledgeBaseService(db)
 
 
 # ============================================================================
@@ -115,9 +126,7 @@ async def query_knowledge(
 ) -> QueryResult:
     """Query the admin's tenant-scoped knowledge base."""
     return service.query_knowledge(
-        request.query,
-        request.n_results,
-        filter_metadata={"tenant_id": principal.tenant_id},
+        request.query, request.n_results, tenant_id=principal.tenant_id
     )
 
 
@@ -129,18 +138,16 @@ async def query_knowledge_get(
     service: KnowledgeBaseService = Depends(get_knowledge_service),
 ) -> QueryResult:
     """Query the admin's tenant-scoped knowledge base (GET)."""
-    return service.query_knowledge(
-        q, n, filter_metadata={"tenant_id": principal.tenant_id}
-    )
+    return service.query_knowledge(q, n, tenant_id=principal.tenant_id)
 
 
 @router.get("/stats")
 async def get_knowledge_stats(
-    _principal: Principal = Depends(require_role("admin")),
+    principal: Principal = Depends(require_role("admin")),
     service: KnowledgeBaseService = Depends(get_knowledge_service),
 ):
-    """Get statistics about the knowledge base (admin only)."""
-    stats = service.get_stats()
+    """Get statistics about the admin's tenant knowledge base (admin only)."""
+    stats = service.get_stats(principal.tenant_id)
     return {
         "status": "healthy",
         "knowledge_base": stats,
@@ -156,8 +163,53 @@ async def delete_document(
     """Delete a document and all its chunks within the admin's tenant."""
     success = service.delete_document(document_id, tenant_id=principal.tenant_id)
     if not success:
-        raise HTTPException(status_code=500, detail="Failed to delete document")
+        # Same response for "missing" and "owned by another tenant" (no existence oracle)
+        raise HTTPException(status_code=404, detail="Document not found")
     return {"success": True, "message": f"Document {document_id} deleted"}
+
+
+@router.post("/document/{document_id}/quarantine")
+async def set_document_quarantine(
+    document_id: str,
+    request: QuarantineRequest,
+    principal: Principal = Depends(require_role("admin")),
+    service: KnowledgeBaseService = Depends(get_knowledge_service),
+):
+    """Quarantine (exclude from retrieval) or release a document within the admin's tenant."""
+    ok = service.set_document_quarantine(
+        document_id, tenant_id=principal.tenant_id, quarantined=request.quarantined
+    )
+    if not ok:
+        raise HTTPException(status_code=404, detail="Document not found")
+    return {"success": True, "document_id": document_id, "quarantined": request.quarantined}
+
+
+@router.post("/seed", response_model=list[IngestionResult])
+async def seed_starter_corpus(
+    principal: Principal = Depends(require_role("admin")),
+    service: KnowledgeBaseService = Depends(get_knowledge_service),
+):
+    """Ingest the bundled startup playbooks into the admin's tenant (idempotent, content-addressed)."""
+    return service.seed_starter_corpus(principal.tenant_id)
+
+
+@router.post("/purge-expired")
+async def purge_expired_knowledge(
+    principal: Principal = Depends(require_role("admin")),
+    service: KnowledgeBaseService = Depends(get_knowledge_service),
+):
+    """Hard-delete TTL-expired documents, chunks, episodic memories and artifacts for this tenant."""
+    from services.artifact_store import ArtifactStore
+    from services.memory_store import EpisodicMemoryStore
+
+    result = service.purge_expired(principal.tenant_id)
+    result["memories_purged"] = EpisodicMemoryStore(embedder=service.embedder).purge_expired(
+        service.db, tenant_id=principal.tenant_id
+    )
+    result["artifacts_purged"] = ArtifactStore().purge_expired(
+        service.db, tenant_id=principal.tenant_id
+    )
+    return result
 
 
 @router.delete("/clear")
@@ -166,7 +218,7 @@ async def clear_knowledge_base(
     principal: Principal = Depends(require_role("admin")),
     service: KnowledgeBaseService = Depends(get_knowledge_service),
 ):
-    """Clear all documents from the knowledge base (admin only, destructive)."""
+    """Clear all documents from the admin's OWN tenant knowledge base (admin only, destructive)."""
     if not confirm:
         raise HTTPException(
             status_code=400,
@@ -174,11 +226,16 @@ async def clear_knowledge_base(
         )
 
     logger.warning(f"⚠️ Admin {principal.user_id} clearing knowledge base (tenant={principal.tenant_id})")
-    success = service.clear_all()
-    if not success:
-        raise HTTPException(status_code=500, detail="Failed to clear knowledge base")
+    try:
+        deleted = service.clear_all(principal.tenant_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
 
-    return {"success": True, "message": "Knowledge base cleared"}
+    return {
+        "success": True,
+        "message": "Knowledge base cleared for tenant",
+        "documents_deleted": deleted,
+    }
 
 
 @router.get("/health")
@@ -189,5 +246,8 @@ async def admin_health(
     return {
         "status": "healthy",
         "service": "knowledge_base",
+        "storage": "postgresql_hybrid",
+        "embedding_mode": settings.EMBEDDING_MODE,
+        "reranker_mode": settings.RERANKER_MODE,
         "pdf_support": True,
     }

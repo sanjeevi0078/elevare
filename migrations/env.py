@@ -18,6 +18,12 @@ from models.durable_models import (  # noqa: F401
     ApprovalRequest,
     IdempotencyRecord,
 )
+from models.memory_models import (  # noqa: F401
+    ArtifactRecord,
+    EpisodicMemory,
+    KnowledgeChunk,
+    KnowledgeDocument,
+)
 from models.user_models import Skill, Tenant, User  # noqa: F401
 
 config = context.config

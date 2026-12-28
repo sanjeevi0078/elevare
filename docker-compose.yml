@@ -18,7 +18,6 @@ services:
       - "8000:8000"
     volumes:
       - .:/app
-      - ./db/chroma_storage:/app/db/chroma_storage  # Persist vector DB
     env_file:
       - .env
     environment:
@@ -53,7 +52,6 @@ services:
     container_name: elevare-agent-worker
     volumes:
       - .:/app
-      - ./db/chroma_storage:/app/db/chroma_storage
     env_file:
       - .env
     environment:

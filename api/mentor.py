@@ -8,7 +8,10 @@ This module provides:
 3. Simple Q&A interface for users
 """
 
+import json
 import logging
+from typing import List, Optional
+
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 from security import Principal, get_current_principal
@@ -41,13 +44,29 @@ class MentorRequest(BaseModel):
     )
 
 
+class MentorCitation(BaseModel):
+    """One retrieved chunk the answer was grounded on."""
+    citation_id: str
+    document_id: str
+    source: str
+    score: Optional[float] = None
+    excerpt: str
+
+
 class MentorResponse(BaseModel):
     """Response model for AI Mentor answers."""
     question: str = Field(description="The original question")
     answer: str = Field(description="Evidence-based answer from the knowledge base")
     sources: str = Field(
-        default="Startup knowledge base (5 case studies)",
-        description="Information about the sources used"
+        description="Human-readable list of the sources actually retrieved for this answer"
+    )
+    citations: List[MentorCitation] = Field(
+        default_factory=list,
+        description="Tenant-scoped chunks retrieved for this answer (cite as [cit:<citation_id>])",
+    )
+    citations_verified: bool = Field(
+        default=True,
+        description="False if the model cited ids outside the retrieved set (those markers were stripped)",
     )
 
 
@@ -80,8 +99,10 @@ async def ask_ai_mentor(
     Returns:
         {
             "question": "How do I validate...",
-            "answer": "Based on successful B2B SaaS case studies, here are the key steps...",
-            "sources": "Startup knowledge base (5 case studies)"
+            "answer": "Talk to users weekly and track retention [cit:cit-3f9a...]",
+            "sources": "2 chunk(s) from your workspace knowledge base: product_market_fit.txt",
+            "citations": [{"citation_id": "cit-3f9a...", "source": "product_market_fit.txt", ...}],
+            "citations_verified": true
         }
     """
     try:
@@ -89,15 +110,41 @@ async def ask_ai_mentor(
             f"🤖 AI Mentor received question from user={principal.user_id} tenant={principal.tenant_id}: {request.question[:100]}..."
         )
         
-        # Call the RAG tool to get evidence-based answer
-        answer = await ecosystem_discovery_tool.ainvoke({"query": request.question})
-        
-        logger.info(f"✅ AI Mentor generated answer ({len(answer)} chars)")
-        
+        # Tenant comes ONLY from the verified JWT principal (never from the request body)
+        raw = await ecosystem_discovery_tool.ainvoke(
+            {"query": request.question, "tenant_id": principal.tenant_id}
+        )
+        envelope = json.loads(raw) if isinstance(raw, str) else raw
+        if not envelope.get("ok"):
+            raise RuntimeError(envelope.get("error_summary") or "knowledge tool failed")
+
+        data = envelope.get("data") or {}
+        citations = [
+            MentorCitation(
+                citation_id=c["chunk_id"],
+                document_id=c["document_id"],
+                source=c["source"],
+                score=c.get("score"),
+                excerpt=c["excerpt"],
+            )
+            for c in data.get("citations", [])
+        ]
+        unique_sources = list(dict.fromkeys(c.source for c in citations))
+        sources = (
+            f"{len(citations)} chunk(s) from your workspace knowledge base: " + ", ".join(unique_sources)
+            if citations
+            else "No matching documents in your workspace knowledge base"
+        )
+        answer = data.get("answer", "")
+
+        logger.info(f"✅ AI Mentor generated answer ({len(answer)} chars, {len(citations)} citations)")
+
         return MentorResponse(
             question=request.question,
             answer=answer,
-            sources="Startup knowledge base (5 case studies: PMF, fundraising, team building, legal, GTM)"
+            sources=sources,
+            citations=citations,
+            citations_verified=bool(data.get("citations_verified", True)),
         )
         
     except Exception as e:

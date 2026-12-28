@@ -1,45 +1,51 @@
 """
-Startup Knowledge Base - Dynamic Ingestion Engine
-Manages the vector store for startup case studies, best practices, and domain knowledge.
+Startup Knowledge Base — PostgreSQL Hybrid Semantic Memory (Zero ChromaDB / langchain-community)
+================================================================================================
+Tenant-scoped ingestion & retrieval engine backed by PostgreSQL:
 
-This service provides:
-1. Dynamic document ingestion (PDF, TXT, MD) via file upload
-2. Vector embeddings using HuggingFace (free and local)
-3. Persistent storage with ChromaDB
-4. RAG retriever for agent queries
-5. Admin API for knowledge management
-
-Architecture:
-- Input: Admin uploads a file (PDF, TXT, MD)
-- Extraction: Strip raw text from binary format
-- Chunking: RecursiveCharacterTextSplitter (1000 chars, 200 overlap)
-- Embedding: all-MiniLM-L6-v2 (384 dimensions)
-- Storage: ChromaDB (persistent, local)
+- Ingestion: PDF / TXT / MD / raw text -> `RecursiveCharacterTextSplitter` chunks ->
+  SHA-256 provenance (`content_sha256`, immutable `citation_id`) -> deterministic 0-GB dense
+  embeddings (`EMBEDDING_MODE`) -> `knowledge_documents` + `knowledge_chunks`
+  (`content_tsv` auto-generated via `GENERATED ALWAYS AS (to_tsvector('english', content)) STORED`,
+  `embedding_vec` dual-written when pgvector is installed).
+- Governance: indirect prompt-injection scanning with chunk quarantine, tenant-scoped deletion,
+  quarantine toggles, TTL (`expires_at`) and purge of expired records.
+- Retrieval: `HybridRetriever` (FTS + dense + RRF + rerank), always filtered by `tenant_id`.
+- Safety: `clear_all(tenant_id)` FAILS CLOSED on missing/empty tenant (never an unscoped wipe).
 """
 
-import io
-import os
+from __future__ import annotations
+
 import hashlib
+import io
+import json
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List, Optional, Dict, Any, Union
+from typing import Any, Dict, List, Optional
 
 from fastapi import UploadFile
-from langchain_community.vectorstores import Chroma
-from langchain_community.embeddings import HuggingFaceEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_community.document_loaders import DirectoryLoader, TextLoader
-from langchain_core.documents import Document
 from pydantic import BaseModel, Field
+from sqlalchemy import text
+from sqlalchemy.orm import Session
 
-# PDF parsing
+from config import settings
+from services.hybrid_retriever import (
+    HybridRetriever,
+    SearchMode,
+    sha256_text,
+    sync_pgvector_embeddings,
+)
+from services.prompt_injection import scan_for_prompt_injection
+from services.retrieval_providers import get_embedding_provider
+
 try:
     from pypdf import PdfReader
+
     PDF_SUPPORT = True
-except ImportError:
+except ImportError:  # pragma: no cover
     PDF_SUPPORT = False
-    print("⚠️ pypdf not installed. PDF support disabled.")
 
 logger = logging.getLogger(__name__)
 
@@ -48,29 +54,21 @@ logger = logging.getLogger(__name__)
 # CONFIGURATION
 # ============================================================================
 
-CHROMA_DB_PATH = "./db/chroma_storage"  # Persistent storage path
 DOCS_PATH = "./startup_docs"
-
-# Embedding model configuration (using HuggingFace - free and local)
-EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"  # Fast and efficient
-
-# Text splitting configuration
 CHUNK_SIZE = 1000
 CHUNK_OVERLAP = 200
-
-# Retrieval configuration
-DEFAULT_K = 3  # Number of documents to retrieve
-
-# Supported file types
-SUPPORTED_EXTENSIONS = {'.pdf', '.txt', '.md', '.markdown'}
+DEFAULT_K = 3
+SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".md", ".markdown"}
 
 
 # ============================================================================
 # RESPONSE MODELS
 # ============================================================================
 
+
 class IngestionResult(BaseModel):
     """Result of a document ingestion operation."""
+
     success: bool
     filename: str
     file_type: str
@@ -82,460 +80,422 @@ class IngestionResult(BaseModel):
 
 class QueryResult(BaseModel):
     """Result of a knowledge base query."""
+
     query: str
     results: List[Dict[str, Any]]
     total_results: int
 
 
 # ============================================================================
-# KNOWLEDGE BASE SERVICE (Enterprise Ingestion Engine)
+# PROVENANCE HELPERS
 # ============================================================================
 
+
+def make_document_id(tenant_id: str, content_sha256: str) -> str:
+    """Deterministic per-tenant document id (identical content re-ingested -> same id)."""
+    return "doc-" + hashlib.sha256(f"{tenant_id}:{content_sha256}".encode()).hexdigest()[:24]
+
+
+def make_citation_id(document_id: str, chunk_index: int, chunk_sha256: str) -> str:
+    """Immutable citation id bound to document, position, and exact chunk bytes."""
+    return "cit-" + hashlib.sha256(f"{document_id}:{chunk_index}:{chunk_sha256}".encode()).hexdigest()[:20]
+
+
+def _require_tenant(tenant_id: Optional[str]) -> str:
+    tid = (tenant_id or "").strip()
+    if not tid:
+        raise ValueError("tenant_id is required for all knowledge base operations (fail-closed)")
+    return tid
+
+
+# ============================================================================
+# KNOWLEDGE BASE SERVICE
+# ============================================================================
+
+
 class KnowledgeBaseService:
-    """
-    Dynamic Knowledge Ingestion Engine for Elevare.
-    
-    Handles file uploads, chunking, embedding, and vector storage.
-    Supports PDF, TXT, and Markdown files.
-    
-    Usage:
-        service = KnowledgeBaseService()
-        result = await service.ingest_document(uploaded_file)
-        query_result = service.query_knowledge("How to raise funds?")
-    """
-    
-    _instance: Optional['KnowledgeBaseService'] = None
-    _embeddings = None
-    _vector_store = None
-    
-    def __new__(cls) -> 'KnowledgeBaseService':
-        """Singleton pattern to reuse embeddings and vector store."""
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-            cls._instance._initialized = False
-        return cls._instance
-    
-    def __init__(self):
-        """Initialize the knowledge base service."""
-        if self._initialized:
-            return
-            
-        logger.info("🔧 Initializing KnowledgeBaseService...")
-        
-        # Ensure storage directory exists
-        Path(CHROMA_DB_PATH).mkdir(parents=True, exist_ok=True)
-        
-        # Initialize embeddings (singleton)
-        if KnowledgeBaseService._embeddings is None:
-            logger.info(f"📦 Loading embedding model: {EMBEDDING_MODEL}")
-            KnowledgeBaseService._embeddings = HuggingFaceEmbeddings(
-                model_name=EMBEDDING_MODEL,
-                model_kwargs={'device': 'cpu'},
-                encode_kwargs={'normalize_embeddings': True}
-            )
-            logger.info("✅ Embedding model loaded")
-        
-        # Initialize text splitter
+    """Tenant-scoped PostgreSQL knowledge base with hybrid retrieval & injection quarantine."""
+
+    def __init__(
+        self,
+        db: Optional[Session] = None,
+        *,
+        chunk_size: int = CHUNK_SIZE,
+        chunk_overlap: int = CHUNK_OVERLAP,
+        quarantine_on_injection: bool = True,
+        retriever: Optional[HybridRetriever] = None,
+    ) -> None:
+        self._db = db
+        self._owns_session = False
+        self.quarantine_on_injection = quarantine_on_injection
+        self.embedder = get_embedding_provider()
+        self.retriever = retriever or HybridRetriever(embedder=self.embedder)
         self._text_splitter = RecursiveCharacterTextSplitter(
-            chunk_size=CHUNK_SIZE,
-            chunk_overlap=CHUNK_OVERLAP,
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
             length_function=len,
             is_separator_regex=False,
-            separators=["\n\n", "\n", ". ", " ", ""]
+            separators=["\n\n", "\n", ". ", " ", ""],
         )
-        
-        # Initialize vector store
-        if KnowledgeBaseService._vector_store is None:
-            KnowledgeBaseService._vector_store = Chroma(
-                persist_directory=CHROMA_DB_PATH,
-                embedding_function=KnowledgeBaseService._embeddings,
-                collection_name="elevare_knowledge"
-            )
-            logger.info(f"✅ ChromaDB initialized at {CHROMA_DB_PATH}")
-        
-        self._initialized = True
-        logger.info("✅ KnowledgeBaseService ready")
-    
+
     @property
-    def embeddings(self):
-        return KnowledgeBaseService._embeddings
-    
-    @property
-    def vector_store(self) -> Chroma:
-        return KnowledgeBaseService._vector_store
-    
-    # -------------------------------------------------------------------------
-    # TEXT EXTRACTION
-    # -------------------------------------------------------------------------
-    
+    def db(self) -> Session:
+        if self._db is None:
+            from db.database import SessionLocal
+
+            self._db = SessionLocal()
+            self._owns_session = True
+        return self._db
+
+    def close(self) -> None:
+        if self._owns_session and self._db is not None:
+            self._db.close()
+            self._db = None
+
+    # ------------------------------------------------------------------ extraction
+
     def _extract_text_from_pdf(self, file_content: bytes) -> str:
-        """Extract text from PDF file content."""
         if not PDF_SUPPORT:
-            raise ValueError("PDF support not available. Install pypdf: pip install pypdf")
-        
+            raise ValueError("PDF support not available. Install pypdf.")
         try:
-            pdf_reader = PdfReader(io.BytesIO(file_content))
-            text_parts = []
-            
-            for page_num, page in enumerate(pdf_reader.pages):
+            reader = PdfReader(io.BytesIO(file_content))
+            parts = []
+            for page_num, page in enumerate(reader.pages):
                 page_text = page.extract_text()
                 if page_text:
-                    text_parts.append(f"[Page {page_num + 1}]\n{page_text}")
-            
-            full_text = "\n\n".join(text_parts)
-            logger.info(f"📄 Extracted {len(full_text)} characters from PDF ({len(pdf_reader.pages)} pages)")
-            return full_text
-            
+                    parts.append(f"[Page {page_num + 1}]\n{page_text}")
+            return "\n\n".join(parts)
         except Exception as e:
-            logger.error(f"Failed to extract PDF text: {e}")
-            raise ValueError(f"Failed to parse PDF: {str(e)}")
-    
+            raise ValueError(f"Failed to parse PDF: {e}")
+
     def _extract_text_from_txt(self, file_content: bytes) -> str:
-        """Extract text from TXT/MD file content."""
-        try:
-            # Try UTF-8 first, then fall back to other encodings
-            for encoding in ['utf-8', 'latin-1', 'cp1252']:
-                try:
-                    return file_content.decode(encoding)
-                except UnicodeDecodeError:
-                    continue
-            
-            # Last resort: decode with errors='replace'
-            return file_content.decode('utf-8', errors='replace')
-            
-        except Exception as e:
-            logger.error(f"Failed to extract text: {e}")
-            raise ValueError(f"Failed to parse text file: {str(e)}")
-    
+        for encoding in ("utf-8", "latin-1", "cp1252"):
+            try:
+                return file_content.decode(encoding)
+            except UnicodeDecodeError:
+                continue
+        return file_content.decode("utf-8", errors="replace")
+
     def _detect_file_type(self, filename: str) -> str:
-        """Detect file type from filename extension."""
         ext = Path(filename).suffix.lower()
-        
-        if ext == '.pdf':
-            return 'pdf'
-        elif ext in {'.txt', '.md', '.markdown'}:
-            return 'text'
-        else:
-            raise ValueError(f"Unsupported file type: {ext}. Supported: {SUPPORTED_EXTENSIONS}")
-    
-    # -------------------------------------------------------------------------
-    # DOCUMENT INGESTION
-    # -------------------------------------------------------------------------
-    
+        if ext == ".pdf":
+            return "pdf"
+        if ext in {".txt", ".md", ".markdown"}:
+            return "text"
+        raise ValueError(f"Unsupported file type: {ext}. Supported: {sorted(SUPPORTED_EXTENSIONS)}")
+
+    # ------------------------------------------------------------------ ingestion
+
     async def ingest_document(
-        self, file: UploadFile, tenant_id: str = "global"
+        self, file: UploadFile, tenant_id: str, *, ttl_seconds: Optional[int] = None
     ) -> IngestionResult:
-        """
-        Ingest a document into the knowledge base.
-        
-        Process:
-        1. Detect file type (PDF, TXT, MD)
-        2. Extract raw text
-        3. Split into chunks with RecursiveCharacterTextSplitter
-        4. Generate embeddings
-        5. Store in ChromaDB with metadata
-        
-        Args:
-            file: FastAPI UploadFile object
-            
-        Returns:
-            IngestionResult with success status and details
-        """
         filename = file.filename or "unknown"
-        
         try:
-            # Detect file type
             file_type = self._detect_file_type(filename)
-            logger.info(f"📥 Ingesting {filename} (type: {file_type})")
-            
-            # Read file content
             content = await file.read()
-            
-            if len(content) == 0:
+            if not content:
                 return IngestionResult(
-                    success=False,
-                    filename=filename,
-                    file_type=file_type,
-                    chunks_created=0,
-                    document_id="",
-                    message="File is empty"
+                    success=False, filename=filename, file_type=file_type,
+                    chunks_created=0, document_id="", message="File is empty",
                 )
-            
-            # Extract text based on file type
-            if file_type == 'pdf':
-                text = self._extract_text_from_pdf(content)
-            else:
-                text = self._extract_text_from_txt(content)
-            
-            if not text.strip():
-                return IngestionResult(
-                    success=False,
-                    filename=filename,
-                    file_type=file_type,
-                    chunks_created=0,
-                    document_id="",
-                    message="No text content could be extracted"
-                )
-            
-            # Generate document ID (hash of content for deduplication)
-            doc_id = hashlib.md5(content).hexdigest()[:12]
-            
-            # Create chunks
-            chunks = self._text_splitter.split_text(text)
-            logger.info(f"✂️ Created {len(chunks)} chunks from {filename}")
-            
-            # Create Document objects with metadata
-            documents = []
-            for i, chunk in enumerate(chunks):
-                doc = Document(
-                    page_content=chunk,
-                    metadata={
-                        "tenant_id": tenant_id,
-                        "source": filename,
-                        "document_id": doc_id,
-                        "chunk_index": i,
-                        "total_chunks": len(chunks),
-                        "file_type": file_type,
-                        "ingested_at": datetime.utcnow().isoformat(),
-                        "char_count": len(chunk)
-                    }
-                )
-                documents.append(doc)
-            
-            # Add to vector store
-            self.vector_store.add_documents(documents)
-            logger.info(f"✅ Added {len(documents)} chunks to vector store")
-            
+            raw_text = (
+                self._extract_text_from_pdf(content) if file_type == "pdf" else self._extract_text_from_txt(content)
+            )
+            return self._persist(
+                raw_text, source_name=filename, file_type=file_type, tenant_id=tenant_id, ttl_seconds=ttl_seconds
+            )
+        except ValueError as e:
             return IngestionResult(
-                success=True,
-                filename=filename,
-                file_type=file_type,
-                chunks_created=len(chunks),
-                document_id=doc_id,
-                message=f"Successfully ingested {filename}",
-                metadata={
-                    "total_characters": len(text),
-                    "avg_chunk_size": len(text) // len(chunks) if chunks else 0
+                success=False, filename=filename, file_type="unknown",
+                chunks_created=0, document_id="", message=str(e),
+            )
+
+    def ingest_text(
+        self,
+        text_content: str,
+        source_name: str = "manual_input",
+        tenant_id: Optional[str] = None,
+        *,
+        ttl_seconds: Optional[int] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> IngestionResult:
+        return self._persist(
+            text_content,
+            source_name=source_name,
+            file_type="text",
+            tenant_id=_require_tenant(tenant_id),
+            ttl_seconds=ttl_seconds,
+            metadata=metadata,
+        )
+
+    def _persist(
+        self,
+        raw_text: str,
+        *,
+        source_name: str,
+        file_type: str,
+        tenant_id: str,
+        ttl_seconds: Optional[int] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> IngestionResult:
+        tid = _require_tenant(tenant_id)
+        if not (raw_text or "").strip():
+            return IngestionResult(
+                success=False, filename=source_name, file_type=file_type,
+                chunks_created=0, document_id="", message="No text content could be extracted",
+            )
+
+        db = self.db
+        doc_sha = sha256_text(raw_text)
+        doc_id = make_document_id(tid, doc_sha)
+
+        existing = db.execute(
+            text("SELECT chunk_count FROM knowledge_documents WHERE id = :id AND tenant_id = :tid"),
+            {"id": doc_id, "tid": tid},
+        ).fetchone()
+        if existing is not None:
+            return IngestionResult(
+                success=True, filename=source_name, file_type=file_type,
+                chunks_created=int(existing[0]), document_id=doc_id,
+                message="Document already ingested (content-addressed dedup)",
+                metadata={"deduplicated": True, "content_sha256": doc_sha},
+            )
+
+        chunks = [c for c in self._text_splitter.split_text(raw_text) if c.strip()]
+        embeddings = self.embedder.embed_many(chunks)
+        expires_at = (
+            datetime.now(timezone.utc) + timedelta(seconds=int(ttl_seconds)) if ttl_seconds else None
+        )
+
+        chunk_rows: List[Dict[str, Any]] = []
+        doc_reasons: List[str] = []
+        flagged_chunks = 0
+        for idx, (chunk, emb) in enumerate(zip(chunks, embeddings)):
+            scan = scan_for_prompt_injection(chunk)
+            if scan.flagged:
+                flagged_chunks += 1
+                for r in scan.reasons:
+                    if r not in doc_reasons:
+                        doc_reasons.append(r)
+            chunk_sha = sha256_text(chunk)
+            chunk_rows.append(
+                {
+                    "id": f"{doc_id}:{idx}",
+                    "document_id": doc_id,
+                    "tenant_id": tid,
+                    "chunk_index": idx,
+                    "source_name": source_name[:255],
+                    "content": chunk,
+                    "content_sha256": chunk_sha,
+                    "citation_id": make_citation_id(doc_id, idx, chunk_sha),
+                    "embedding": emb,
+                    "injection_flag": scan.flagged,
+                    "quarantined": bool(scan.flagged and self.quarantine_on_injection),
+                    "chunk_metadata": json.dumps(
+                        {"injection_reasons": scan.reasons, "injection_score": scan.score}
+                    ),
+                    "expires_at": expires_at,
                 }
             )
-            
-        except ValueError as e:
-            logger.error(f"Validation error: {e}")
-            return IngestionResult(
-                success=False,
-                filename=filename,
-                file_type="unknown",
-                chunks_created=0,
-                document_id="",
-                message=str(e)
-            )
-        except Exception as e:
-            logger.exception(f"Ingestion failed for {filename}")
-            return IngestionResult(
-                success=False,
-                filename=filename,
-                file_type="unknown",
-                chunks_created=0,
-                document_id="",
-                message=f"Ingestion failed: {str(e)}"
-            )
-    
-    def ingest_text(
-        self, text: str, source_name: str = "manual_input", tenant_id: str = "global"
-    ) -> IngestionResult:
-        """
-        Ingest raw text directly into the knowledge base.
-        
-        Args:
-            text: Raw text content to ingest
-            source_name: Name to use as the source
-            
-        Returns:
-            IngestionResult with success status
-        """
-        try:
-            if not text.strip():
-                return IngestionResult(
-                    success=False,
-                    filename=source_name,
-                    file_type="text",
-                    chunks_created=0,
-                    document_id="",
-                    message="Text is empty"
+
+        doc_status = (
+            "QUARANTINED"
+            if chunks and flagged_chunks == len(chunks) and self.quarantine_on_injection
+            else "ACTIVE"
+        )
+        db.execute(
+            text(
+                """
+                INSERT INTO knowledge_documents (
+                    id, tenant_id, source_name, file_type, content_sha256, chunk_count, status,
+                    injection_flag, injection_reasons, doc_metadata, expires_at, created_at, updated_at
+                ) VALUES (
+                    :id, :tid, :source_name, :file_type, :sha, :chunk_count, :status,
+                    :injection_flag, CAST(:reasons AS jsonb), CAST(:meta AS jsonb), :expires_at, NOW(), NOW()
                 )
-            
-            doc_id = hashlib.md5(text.encode()).hexdigest()[:12]
-            chunks = self._text_splitter.split_text(text)
-            
-            documents = []
-            for i, chunk in enumerate(chunks):
-                doc = Document(
-                    page_content=chunk,
-                    metadata={
-                        "tenant_id": tenant_id,
-                        "source": source_name,
-                        "document_id": doc_id,
-                        "chunk_index": i,
-                        "total_chunks": len(chunks),
-                        "file_type": "text",
-                        "ingested_at": datetime.utcnow().isoformat()
-                    }
-                )
-                documents.append(doc)
-            
-            self.vector_store.add_documents(documents)
-            
-            return IngestionResult(
-                success=True,
-                filename=source_name,
-                file_type="text",
-                chunks_created=len(chunks),
-                document_id=doc_id,
-                message=f"Successfully ingested {len(chunks)} chunks"
+                """
+            ),
+            {
+                "id": doc_id,
+                "tid": tid,
+                "source_name": source_name[:255],
+                "file_type": file_type,
+                "sha": doc_sha,
+                "chunk_count": len(chunks),
+                "status": doc_status,
+                "injection_flag": flagged_chunks > 0,
+                "reasons": json.dumps(doc_reasons),
+                "meta": json.dumps({"total_characters": len(raw_text), **(metadata or {})}, default=str),
+                "expires_at": expires_at,
+            },
+        )
+        if chunk_rows:
+            db.execute(
+                text(
+                    """
+                    INSERT INTO knowledge_chunks (
+                        id, document_id, tenant_id, chunk_index, source_name, content, content_sha256,
+                        citation_id, embedding, injection_flag, quarantined, chunk_metadata, expires_at, created_at
+                    ) VALUES (
+                        :id, :document_id, :tenant_id, :chunk_index, :source_name, :content, :content_sha256,
+                        :citation_id, CAST(:embedding AS double precision[]), :injection_flag, :quarantined,
+                        CAST(:chunk_metadata AS jsonb), :expires_at, NOW()
+                    )
+                    """
+                ),
+                chunk_rows,
             )
-            
-        except Exception as e:
-            logger.exception(f"Text ingestion failed")
-            return IngestionResult(
-                success=False,
-                filename=source_name,
-                file_type="text",
-                chunks_created=0,
-                document_id="",
-                message=str(e)
-            )
-    
-    # -------------------------------------------------------------------------
-    # QUERYING
-    # -------------------------------------------------------------------------
-    
+            sync_pgvector_embeddings(db, "knowledge_chunks", [r["id"] for r in chunk_rows])
+        db.commit()
+
+        return IngestionResult(
+            success=True,
+            filename=source_name,
+            file_type=file_type,
+            chunks_created=len(chunks),
+            document_id=doc_id,
+            message=f"Successfully ingested {source_name}",
+            metadata={
+                "content_sha256": doc_sha,
+                "status": doc_status,
+                "injection_flag": flagged_chunks > 0,
+                "flagged_chunks": flagged_chunks,
+                "injection_reasons": doc_reasons,
+                "total_characters": len(raw_text),
+            },
+        )
+
+    # ------------------------------------------------------------------ querying
+
+    def search(self, query_text: str, *, tenant_id: str, k: int = DEFAULT_K, mode: SearchMode = "hybrid"):
+        return self.retriever.search_knowledge(
+            self.db, tenant_id=_require_tenant(tenant_id), query=query_text, k=k, mode=mode
+        )
+
     def query_knowledge(
         self,
         query_text: str,
-        n_results: int = 3,
-        filter_metadata: Optional[Dict[str, Any]] = None
+        n_results: int = DEFAULT_K,
+        filter_metadata: Optional[Dict[str, Any]] = None,
+        *,
+        tenant_id: Optional[str] = None,
     ) -> QueryResult:
-        """
-        Query the knowledge base for relevant information.
-        
-        Args:
-            query_text: The question or search query
-            n_results: Number of results to return (default: 3)
-            filter_metadata: Optional metadata filters
-            
-        Returns:
-            QueryResult with relevant document chunks
-        """
-        try:
-            # Perform similarity search
-            if filter_metadata:
-                docs = self.vector_store.similarity_search(
-                    query_text,
-                    k=n_results,
-                    filter=filter_metadata
-                )
-            else:
-                docs = self.vector_store.similarity_search(
-                    query_text,
-                    k=n_results
-                )
-            
-            # Format results
-            results = []
-            for doc in docs:
-                results.append({
-                    "content": doc.page_content,
-                    "source": doc.metadata.get("source", "Unknown"),
-                    "document_id": doc.metadata.get("document_id", ""),
-                    "chunk_index": doc.metadata.get("chunk_index", 0),
-                    "metadata": doc.metadata
-                })
-            
-            return QueryResult(
-                query=query_text,
-                results=results,
-                total_results=len(results)
-            )
-            
-        except Exception as e:
-            logger.exception(f"Query failed: {query_text}")
-            return QueryResult(
-                query=query_text,
-                results=[],
-                total_results=0
-            )
-    
-    def get_retriever(self, k: int = DEFAULT_K):
-        """Get a LangChain retriever for RAG chains."""
-        return self.vector_store.as_retriever(
-            search_type="similarity",
-            search_kwargs={"k": k}
-        )
-    
-    # -------------------------------------------------------------------------
-    # MANAGEMENT
-    # -------------------------------------------------------------------------
-    
-    def get_stats(self) -> Dict[str, Any]:
-        """Get statistics about the knowledge base."""
-        try:
-            collection = self.vector_store._collection
-            count = collection.count()
-            
-            return {
-                "total_chunks": count,
-                "storage_path": CHROMA_DB_PATH,
-                "embedding_model": EMBEDDING_MODEL,
-                "chunk_size": CHUNK_SIZE,
-                "chunk_overlap": CHUNK_OVERLAP
+        tid = tenant_id or (filter_metadata or {}).get("tenant_id")
+        chunks = self.search(query_text, tenant_id=_require_tenant(tid), k=n_results)
+        results = [
+            {
+                "content": c.content,
+                "source": c.source,
+                "document_id": c.document_id,
+                "chunk_index": c.chunk_index,
+                "citation_id": c.citation_id,
+                "content_sha256": c.content_sha256,
+                "score": c.score,
+                "metadata": {"tenant_id": c.tenant_id, "injection_flag": c.injection_flag},
             }
-        except Exception as e:
-            return {"error": str(e)}
-    
-    def delete_document(
-        self, document_id: str, tenant_id: Optional[str] = None
-    ) -> bool:
-        """Delete all chunks associated with a document ID (tenant-scoped when provided)."""
-        try:
-            where_filter: Dict[str, Any] = {"document_id": document_id}
-            if tenant_id is not None:
-                where_filter = {"$and": [{"document_id": document_id}, {"tenant_id": tenant_id}]}
-            self.vector_store._collection.delete(where=where_filter)
-            logger.info(f"🗑️ Deleted document: {document_id} (tenant={tenant_id})")
-            return True
-        except Exception as e:
-            logger.error(f"Failed to delete document {document_id}: {e}")
+            for c in chunks
+        ]
+        return QueryResult(query=query_text, results=results, total_results=len(results))
+
+    # ------------------------------------------------------------------ governance
+
+    def get_stats(self, tenant_id: str) -> Dict[str, Any]:
+        tid = _require_tenant(tenant_id)
+        row = self.db.execute(
+            text(
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM knowledge_documents WHERE tenant_id = :tid) AS documents,
+                    (SELECT COUNT(*) FROM knowledge_chunks WHERE tenant_id = :tid) AS total_chunks,
+                    (SELECT COUNT(*) FROM knowledge_chunks WHERE tenant_id = :tid AND quarantined) AS quarantined_chunks,
+                    (SELECT COUNT(*) FROM knowledge_chunks WHERE tenant_id = :tid AND injection_flag) AS flagged_chunks
+                """
+            ),
+            {"tid": tid},
+        ).mappings().one()
+        return {
+            **{k: int(v) for k, v in row.items()},
+            "storage": "postgresql",
+            "embedding_mode": settings.EMBEDDING_MODE,
+            "reranker_mode": settings.RERANKER_MODE,
+            "chunk_size": CHUNK_SIZE,
+            "chunk_overlap": CHUNK_OVERLAP,
+        }
+
+    def delete_document(self, document_id: str, tenant_id: str) -> bool:
+        """Tenant-scoped deletion (chunks cascade). Returns False if not owned by tenant."""
+        tid = _require_tenant(tenant_id)
+        row = self.db.execute(
+            text("DELETE FROM knowledge_documents WHERE id = :id AND tenant_id = :tid RETURNING id"),
+            {"id": document_id, "tid": tid},
+        ).fetchone()
+        self.db.commit()
+        return row is not None
+
+    def set_document_quarantine(self, document_id: str, tenant_id: str, quarantined: bool) -> bool:
+        """Toggle quarantine for a document and all its chunks (tenant-scoped)."""
+        tid = _require_tenant(tenant_id)
+        row = self.db.execute(
+            text(
+                """
+                UPDATE knowledge_documents
+                SET status = :status, updated_at = NOW()
+                WHERE id = :id AND tenant_id = :tid
+                RETURNING id
+                """
+            ),
+            {"status": "QUARANTINED" if quarantined else "ACTIVE", "id": document_id, "tid": tid},
+        ).fetchone()
+        if row is None:
+            self.db.rollback()
             return False
-    
-    def clear_all(self) -> bool:
-        """Clear all documents from the knowledge base."""
-        try:
-            # Delete and recreate collection
-            self.vector_store._client.delete_collection("elevare_knowledge")
-            KnowledgeBaseService._vector_store = Chroma(
-                persist_directory=CHROMA_DB_PATH,
-                embedding_function=KnowledgeBaseService._embeddings,
-                collection_name="elevare_knowledge"
+        self.db.execute(
+            text("UPDATE knowledge_chunks SET quarantined = :q WHERE document_id = :id AND tenant_id = :tid"),
+            {"q": quarantined, "id": document_id, "tid": tid},
+        )
+        self.db.commit()
+        return True
+
+    def purge_expired(self, tenant_id: Optional[str] = None) -> Dict[str, int]:
+        """Hard-delete expired documents & chunks (optionally scoped to one tenant)."""
+        scope = "" if tenant_id is None else " AND tenant_id = :tid"
+        params = {} if tenant_id is None else {"tid": _require_tenant(tenant_id)}
+        docs = self.db.execute(
+            text(f"DELETE FROM knowledge_documents WHERE expires_at IS NOT NULL AND expires_at <= NOW(){scope} RETURNING id"),
+            params,
+        ).fetchall()
+        chunks = self.db.execute(
+            text(f"DELETE FROM knowledge_chunks WHERE expires_at IS NOT NULL AND expires_at <= NOW(){scope} RETURNING id"),
+            params,
+        ).fetchall()
+        self.db.commit()
+        return {"documents_purged": len(docs), "chunks_purged": len(chunks)}
+
+    def clear_all(self, tenant_id: str) -> int:
+        """Delete ALL knowledge for ONE tenant. Raises ValueError on missing/empty tenant (fail-closed)."""
+        if tenant_id is None or not str(tenant_id).strip():
+            raise ValueError("clear_all requires a non-empty tenant_id; unscoped wipes are forbidden")
+        rows = self.db.execute(
+            text("DELETE FROM knowledge_documents WHERE tenant_id = :tid RETURNING id"),
+            {"tid": str(tenant_id).strip()},
+        ).fetchall()
+        self.db.commit()
+        return len(rows)
+
+    def seed_starter_corpus(self, tenant_id: str) -> List[IngestionResult]:
+        """Ingest bundled startup playbooks into a tenant workspace."""
+        docs_path = ensure_docs_directory()
+        results = []
+        for path in sorted(Path(docs_path).glob("*.txt")):
+            results.append(
+                self.ingest_text(path.read_text(encoding="utf-8"), source_name=path.name, tenant_id=tenant_id)
             )
-            logger.info("🗑️ Cleared all documents from knowledge base")
-            return True
-        except Exception as e:
-            logger.error(f"Failed to clear knowledge base: {e}")
-            return False
+        return results
 
 
 # ============================================================================
-# LEGACY COMPATIBILITY - VECTOR STORE MANAGEMENT
+# BUNDLED STARTER CORPUS
 # ============================================================================
-
-def get_embeddings():
-    """Get or create the embeddings model using HuggingFace (free and local)."""
-    return HuggingFaceEmbeddings(
-        model_name=EMBEDDING_MODEL,
-        model_kwargs={'device': 'cpu'},  # Use CPU (change to 'cuda' if GPU available)
-        encode_kwargs={'normalize_embeddings': True}  # Normalize for better similarity search
-    )
-
 
 def ensure_docs_directory():
     """Ensure the startup_docs directory exists with sample content."""
@@ -779,176 +739,3 @@ Good for:
     
     return docs_path
 
-
-def load_documents() -> List[Document]:
-    """Load all documents from the startup_docs directory."""
-    docs_path = ensure_docs_directory()
-    
-    # Load text files
-    loader = DirectoryLoader(
-        str(docs_path),
-        glob="**/*.txt",
-        loader_cls=TextLoader,
-        show_progress=True
-    )
-    
-    documents = loader.load()
-    print(f"📚 Loaded {len(documents)} documents")
-    
-    return documents
-
-
-def split_documents(documents: List[Document]) -> List[Document]:
-    """Split documents into chunks for better retrieval."""
-    text_splitter = RecursiveCharacterTextSplitter(
-        chunk_size=CHUNK_SIZE,
-        chunk_overlap=CHUNK_OVERLAP,
-        length_function=len,
-        is_separator_regex=False,
-    )
-    
-    splits = text_splitter.split_documents(documents)
-    print(f"✂️  Split into {len(splits)} chunks")
-    
-    return splits
-
-
-def get_vector_store() -> Chroma:
-    """
-    Get or create the persistent vector store.
-    
-    If the vector store doesn't exist, it will:
-    1. Load documents from startup_docs/
-    2. Split them into chunks
-    3. Generate embeddings
-    4. Create and persist the ChromaDB store
-    
-    Returns:
-        Chroma vector store instance
-    """
-    chroma_path = Path(CHROMA_DB_PATH)
-    embeddings = get_embeddings()
-    
-    if not chroma_path.exists() or not list(chroma_path.glob("*.sqlite3")):
-        print("🔨 Creating new vector store...")
-        
-        # Load and process documents
-        documents = load_documents()
-        splits = split_documents(documents)
-        
-        # Create vector store
-        vector_store = Chroma.from_documents(
-            documents=splits,
-            embedding=embeddings,
-            persist_directory=CHROMA_DB_PATH
-        )
-        
-        print(f"✅ Vector store created at {CHROMA_DB_PATH}")
-    else:
-        # Load existing vector store
-        vector_store = Chroma(
-            persist_directory=CHROMA_DB_PATH,
-            embedding_function=embeddings
-        )
-        
-        print(f"✅ Loaded existing vector store from {CHROMA_DB_PATH}")
-    
-    return vector_store
-
-
-def create_rag_retriever(k: int = DEFAULT_K):
-    """
-    Create a RAG retriever for querying the knowledge base.
-    
-    Args:
-        k: Number of documents to retrieve (default: 3)
-        
-    Returns:
-        Retriever instance configured for RAG queries
-    """
-    vector_store = get_vector_store()
-    retriever = vector_store.as_retriever(
-        search_type="similarity",
-        search_kwargs={"k": k}
-    )
-    
-    print(f"🔍 RAG retriever ready (top-{k} similarity search)")
-    return retriever
-
-
-# ============================================================================
-# UTILITY FUNCTIONS
-# ============================================================================
-
-def rebuild_vector_store():
-    """Rebuild the vector store from scratch (use if documents change)."""
-    import shutil
-    
-    chroma_path = Path(CHROMA_DB_PATH)
-    if chroma_path.exists():
-        print(f"🗑️  Removing existing vector store at {CHROMA_DB_PATH}")
-        shutil.rmtree(chroma_path)
-    
-    print("🔄 Rebuilding vector store...")
-    get_vector_store()
-    print("✅ Vector store rebuilt successfully")
-
-
-def query_knowledge_base(query: str, k: int = 3) -> str:
-    """
-    Query the knowledge base directly (for testing).
-    
-    Args:
-        query: Question to ask
-        k: Number of results to return
-        
-    Returns:
-        Formatted string with results
-    """
-    retriever = create_rag_retriever(k=k)
-    docs = retriever.get_relevant_documents(query)
-    
-    result = f"Found {len(docs)} relevant documents:\n\n"
-    for i, doc in enumerate(docs, 1):
-        result += f"--- Document {i} ---\n"
-        result += f"Source: {doc.metadata.get('source', 'Unknown')}\n"
-        result += f"Content:\n{doc.page_content[:300]}...\n\n"
-    
-    return result
-
-
-# ============================================================================
-# INITIALIZATION SCRIPT
-# ============================================================================
-
-if __name__ == "__main__":
-    """
-    Run this script to initialize the knowledge base:
-    python -m services.knowledge_base
-    """
-    print("=" * 70)
-    print("🚀 Elevare Knowledge Base Initialization")
-    print("=" * 70)
-    
-    # No API key needed for HuggingFace embeddings (local model)
-    print("📦 Using HuggingFace embeddings (free and local)")
-    
-    # Create vector store
-    try:
-        get_vector_store()
-        print("\n" + "=" * 70)
-        print("✅ Knowledge base initialized successfully!")
-        print("=" * 70)
-        
-        # Test query
-        print("\n🧪 Testing knowledge base with sample query...")
-        test_query = "How do I find product-market fit?"
-        result = query_knowledge_base(test_query)
-        print(f"\nQuery: {test_query}")
-        print(result)
-        
-    except Exception as e:
-        print(f"\n❌ ERROR: {e}")
-        import traceback
-        traceback.print_exc()
-        exit(1)

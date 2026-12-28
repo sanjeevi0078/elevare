@@ -486,6 +486,109 @@ async def decide_approval_request(
 # ============================================================================
 
 
+# ============================================================================
+# TIERED MEMORY & ARTIFACTS (tenant-scoped; founders see only their own memories)
+# ============================================================================
+
+
+class MemoryCreateRequest(BaseModel):
+    """Founder-authored preference / feedback correction stored as episodic memory."""
+
+    summary: str = Field(..., min_length=5, max_length=4000)
+    memory_type: Literal["founder_preference", "feedback"] = Field(default="founder_preference")
+    ttl_seconds: Optional[int] = Field(default=None, ge=60, le=60 * 60 * 24 * 365)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+def _memory_owner_filter(principal: Principal) -> Optional[int]:
+    """Admins manage the whole tenant; founders only their own memories."""
+    return None if principal.is_admin else principal.user_id
+
+
+@router.get("/memory")
+async def list_episodic_memories(
+    q: Optional[str] = Query(default=None, min_length=2, max_length=500),
+    k: int = Query(default=10, ge=1, le=50),
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_sync_db),
+):
+    """List (or hybrid-search with `q`) the caller's episodic memories. Quarantined rows never surface."""
+    from services.memory_store import EpisodicMemoryStore
+
+    store = EpisodicMemoryStore()
+    owner = _memory_owner_filter(principal)
+    if q:
+        hits = store.recall(db, tenant_id=principal.tenant_id, query=q, k=50)
+        if owner is not None:
+            allowed = {m.id for m in store.list(db, tenant_id=principal.tenant_id, user_id=owner, limit=500)}
+            hits = [h for h in hits if h.citation_id in allowed]
+        return {
+            "query": q,
+            "results": [
+                {"memory_id": h.citation_id, "summary": h.content, "memory_type": h.source, "score": h.score}
+                for h in hits[:k]
+            ],
+        }
+    records = store.list(db, tenant_id=principal.tenant_id, user_id=owner, limit=k)
+    return {"results": [r.model_dump(mode="json") for r in records]}
+
+
+@router.post("/memory", status_code=status.HTTP_201_CREATED)
+async def create_episodic_memory(
+    request: MemoryCreateRequest,
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_sync_db),
+):
+    """Store a founder preference / feedback memory (injection-scanned; flagged text is quarantined)."""
+    from services.memory_store import EpisodicMemoryStore
+
+    record = EpisodicMemoryStore().remember(
+        db,
+        tenant_id=principal.tenant_id,
+        user_id=principal.user_id,
+        summary=request.summary,
+        memory_type=request.memory_type,
+        ttl_seconds=request.ttl_seconds,
+    )
+    return record.model_dump(mode="json")
+
+
+@router.delete("/memory/{memory_id}")
+async def delete_episodic_memory(
+    memory_id: str,
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_sync_db),
+):
+    """Hard-delete (purge) one memory. Returns 404 for missing, foreign-tenant, or other users' memories."""
+    from services.memory_store import EpisodicMemoryStore
+
+    deleted = EpisodicMemoryStore().delete(
+        db,
+        tenant_id=principal.tenant_id,
+        memory_id=memory_id,
+        user_id=_memory_owner_filter(principal),
+    )
+    if not deleted:
+        raise NotFoundError(message="Memory not found", resource_type="memory", resource_id=memory_id)
+    return {"success": True, "memory_id": memory_id, "purged": True}
+
+
+@router.get("/artifacts/{artifact_id}")
+async def get_artifact(
+    artifact_id: str,
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_sync_db),
+):
+    """Dereference an `[artifact:<id>]` pointer within the caller's tenant only."""
+    from services.artifact_store import ArtifactStore
+
+    artifact = ArtifactStore().get(db, tenant_id=principal.tenant_id, artifact_id=artifact_id)
+    if artifact is None:
+        raise NotFoundError(message="Artifact not found", resource_type="artifact", resource_id=artifact_id)
+    return artifact.model_dump(mode="json")
+
+
 @router.get("/status", response_model=AgentStatusResponse)
 async def get_agent_status(
     _principal: Principal = Depends(get_current_principal),

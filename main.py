@@ -67,6 +67,12 @@ async def lifespan(app: FastAPI):
         ApprovalRequest,
         IdempotencyRecord,
     )
+    from models.memory_models import (  # noqa: F401
+        ArtifactRecord,
+        EpisodicMemory,
+        KnowledgeChunk,
+        KnowledgeDocument,
+    )
     from models.user_models import Skill, Tenant, User  # noqa: F401
     from services.checkpointer import get_checkpointer_manager
 
