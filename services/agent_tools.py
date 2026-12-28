@@ -43,7 +43,11 @@ from observability.telemetry import tool_span
 from services.collaboration_manager import manager as ws_manager
 from services.idempotency import IdempotencyLedger
 from services.market_profiling_service import MarketProfilingService
-from services.model_gateway import ModelTier, get_model_gateway
+from services.model_gateway import (
+    ModelTier,
+    format_validation_feedback,
+    get_model_gateway,
+)
 
 API_BASE_URL = os.getenv("ELEVARE_API_BASE_URL", "http://127.0.0.1:8000")
 
@@ -142,7 +146,7 @@ async def validate_and_score_idea(raw_idea_text: str) -> str:
             return ToolResult.failure(
                 tool_name="validate_and_score_idea",
                 error_code=ToolErrorCode.VALIDATION_ERROR,
-                error_summary=str(exc),
+                error_summary=format_validation_feedback(exc),
                 retryable=True,
                 retry_hint="Provide raw_idea_text between 10 and 5000 characters.",
                 latency_ms=_elapsed_ms(started),
@@ -200,7 +204,7 @@ async def find_compatible_cofounders(
             return ToolResult.failure(
                 tool_name="find_compatible_cofounders",
                 error_code=ToolErrorCode.VALIDATION_ERROR,
-                error_summary=str(exc),
+                error_summary=format_validation_feedback(exc),
                 retryable=True,
                 retry_hint="Provide non-empty domain and at least one skill.",
                 latency_ms=_elapsed_ms(started),
@@ -272,7 +276,7 @@ async def get_market_profile(domain: str, location: str = "GLOBAL") -> str:
             return ToolResult.failure(
                 tool_name="get_market_profile",
                 error_code=ToolErrorCode.VALIDATION_ERROR,
-                error_summary=str(exc),
+                error_summary=format_validation_feedback(exc),
                 retryable=True,
                 retry_hint="Use a valid domain: Fintech, HealthTech, EdTech, SaaS, E-commerce, ClimateTech, Other.",
                 latency_ms=_elapsed_ms(started),
@@ -323,7 +327,7 @@ async def ecosystem_discovery_tool(
             return ToolResult.failure(
                 tool_name="ecosystem_discovery_tool",
                 error_code=ToolErrorCode.VALIDATION_ERROR,
-                error_summary=str(exc),
+                error_summary=format_validation_feedback(exc),
                 retryable=True,
                 latency_ms=_elapsed_ms(started),
             ).model_dump_json()
@@ -446,7 +450,7 @@ async def find_funding_options(domain: str, stage: str = "pre-seed") -> str:
             return ToolResult.failure(
                 tool_name="find_funding_options",
                 error_code=ToolErrorCode.VALIDATION_ERROR,
-                error_summary=str(exc),
+                error_summary=format_validation_feedback(exc),
                 retryable=True,
                 retry_hint="stage must be one of: pre-seed, seed, series-a.",
                 latency_ms=_elapsed_ms(started),
@@ -518,7 +522,7 @@ async def analyze_legal_requirements(domain: str, location: str = "United States
             return ToolResult.failure(
                 tool_name="analyze_legal_requirements",
                 error_code=ToolErrorCode.VALIDATION_ERROR,
-                error_summary=str(exc),
+                error_summary=format_validation_feedback(exc),
                 retryable=True,
                 latency_ms=_elapsed_ms(started),
             ).model_dump_json()
@@ -583,7 +587,7 @@ async def send_team_notification(
             return ToolResult.failure(
                 tool_name="send_team_notification",
                 error_code=ToolErrorCode.VALIDATION_ERROR,
-                error_summary=str(exc),
+                error_summary=format_validation_feedback(exc),
                 retryable=True,
                 retry_hint="Provide non-empty team_id, message (<=500 chars), and idempotency_key (>=8 chars).",
                 latency_ms=_elapsed_ms(started),

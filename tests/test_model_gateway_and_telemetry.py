@@ -271,6 +271,16 @@ def test_tier1_to_tier2_escalation_on_schema_failure_and_independent_tier2_url(m
     assert calls[2][0].startswith("http://100.64.20.10:8081/v1/")
     # Verify 2nd Tier-1 attempt received concise Pydantic error feedback
     assert any("failed strict schema validation" in m["content"] for m in calls[1][2])
+    # Retry layout matches the SLM training data: [system, user, assistant(failed), user(feedback)]
+    retry_msgs = calls[1][2]
+    assert [m["role"] for m in retry_msgs] == ["system", "user", "assistant", "user"]
+    assert retry_msgs[2]["content"] == '{"label": "X", "confidence": 99.0, "extra": true}'
+    feedback = retry_msgs[3]["content"]
+    assert "validation errors for SimpleExtraction" in feedback
+    assert "- extra: Extra inputs are not permitted [type=extra_forbidden]" in feedback
+    assert "errors.pydantic.dev" not in feedback and "input_value" not in feedback
+    # First attempt carries no retry turns
+    assert [m["role"] for m in calls[0][2]] == ["system", "user"]
 
     spans = exporter.get_finished_spans()
     llm_spans = [s for s in spans if s.name == "llm.escalation_schema_test"]

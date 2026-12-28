@@ -754,3 +754,45 @@ def export_openai_tools(
         for spec in TOOL_REGISTRY.values()
         if risk_tiers is None or spec.annotations.risk_tier in risk_tiers
     ]
+
+
+# =============================================================================
+# CANONICAL IDEMPOTENCY KEYS + TOOL-ROUTER CALL CONTRACT
+# =============================================================================
+
+
+def make_idempotency_key(run_id: str, tool_name: str) -> str:
+    """Canonical `<run_id>:<tool_name>` key for every Tier-2 call.
+
+    Shared verbatim by the workflow HITL gate, `approval_requests`, the PostgreSQL
+    `IdempotencyLedger`, `policy_decisions`, and the SLM fine-tuning data, so a model
+    trained on the dataset emits exactly the key production expects.
+    """
+    if tool_name not in TOOL_REGISTRY:
+        raise KeyError(f"Unknown tool contract: {tool_name!r}")
+    run = (run_id or "").strip()
+    if not run or ":" in run:
+        raise ValueError("run_id must be non-empty and must not contain ':'")
+    key = f"{run}:{tool_name}"
+    if not 8 <= len(key) <= 128:
+        raise ValueError(f"idempotency key length {len(key)} outside 8..128")
+    return key
+
+
+ToolNameLiteral = Literal[tuple(TOOL_REGISTRY)]  # type: ignore[valid-type]
+
+
+class ToolCallRequest(BaseModel):
+    """Single tool selection emitted by the tool-router model (`services/tool_router.py`).
+
+    `tool_name` is constrained to the live TOOL_REGISTRY; `arguments` are validated
+    separately against that tool's strict `input_model` (see `validated_arguments`).
+    """
+
+    tool_name: ToolNameLiteral  # type: ignore[valid-type]
+    arguments: Dict[str, Any]
+
+    model_config = ConfigDict(extra="forbid")
+
+    def validated_arguments(self) -> BaseModel:
+        return TOOL_REGISTRY[self.tool_name].input_model.model_validate(self.arguments)

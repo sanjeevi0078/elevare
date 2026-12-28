@@ -238,6 +238,32 @@ def scrub_pii(text: str) -> str:
     return s
 
 
+MAX_FAILED_OUTPUT_ECHO_CHARS = 6000
+MAX_VALIDATION_FEEDBACK_CHARS = 600
+
+
+def format_validation_feedback(exc: BaseException, *, max_errors: int = 8) -> str:
+    """Compact, version-independent validation feedback for retry turns and tool stderr.
+
+    Uses `ValidationError.errors(include_url=False)` so the text never carries
+    `errors.pydantic.dev/<version>` URLs or echoes large input values; one line per error:
+    `<n> validation error(s) for <Model>` then `- <loc>: <msg> [type=<type>]`.
+    """
+    if isinstance(exc, ValidationError):
+        errors = exc.errors(include_url=False, include_context=False, include_input=False)
+        count = len(errors)
+        lines = [f"{count} validation error{'s' if count != 1 else ''} for {exc.title}"]
+        for err in errors[:max_errors]:
+            loc = ".".join(str(part) for part in err.get("loc", ())) or "<root>"
+            lines.append(f"- {loc}: {err.get('msg', 'invalid')} [type={err.get('type', 'unknown')}]")
+        if count > max_errors:
+            lines.append(f"- ... {count - max_errors} more")
+        return "\n".join(lines)
+    if isinstance(exc, json.JSONDecodeError):
+        return f"Invalid JSON: {exc.msg} at line {exc.lineno} column {exc.colno}"
+    return str(exc).strip() or exc.__class__.__name__
+
+
 def _compact_schema_json(schema_model: Type[BaseModel]) -> str:
     return json.dumps(schema_model.model_json_schema(), separators=(",", ":"))
 
@@ -686,9 +712,15 @@ class ModelGateway:
         user_prompt: str,
         schema_model: Type[BaseModel],
         validation_feedback: Optional[str] = None,
+        failed_output: Optional[str] = None,
     ) -> List[Dict[str, str]]:
         """Always embed compact JSON Schema + raw-JSON contract so backends like
-        `mlx_lm.server` (which ignore `response_format`) still emit valid JSON."""
+        `mlx_lm.server` (which ignore `response_format`) still emit valid JSON.
+
+        Retry layout (matches the SLM fine-tuning data exactly):
+        `[system, user, assistant(failed_output), user(feedback)]` so the model sees
+        its own invalid attempt next to the concise validator errors.
+        """
         compact_schema = _compact_schema_json(schema_model)
         enforced_system = (
             f"{system_prompt.strip()}\n\n"
@@ -702,12 +734,17 @@ class ModelGateway:
             {"role": "user", "content": user_prompt.strip()},
         ]
         if validation_feedback:
+            if failed_output is not None and failed_output.strip():
+                messages.append(
+                    {"role": "assistant", "content": failed_output.strip()[:MAX_FAILED_OUTPUT_ECHO_CHARS]}
+                )
             messages.append(
                 {
                     "role": "user",
                     "content": (
                         "Your previous JSON failed strict schema validation. "
-                        f"Fix these exact errors and return ONLY valid raw JSON:\n{validation_feedback[:600]}"
+                        "Fix these exact errors and return ONLY valid raw JSON:\n"
+                        f"{validation_feedback[:MAX_VALIDATION_FEEDBACK_CHARS]}"
                     ),
                 }
             )
@@ -1004,6 +1041,7 @@ class ModelGateway:
         fallback_triggered = False
         fallback_reason = ""
         last_feedback: Optional[str] = None
+        last_failed_output: Optional[str] = None
         last_error: Optional[Exception] = None
         attempts = 0
 
@@ -1050,7 +1088,11 @@ class ModelGateway:
 
                 attempts += 1
                 messages = self._build_structured_messages(
-                    system_prompt, user_prompt, schema_model, validation_feedback=last_feedback
+                    system_prompt,
+                    user_prompt,
+                    schema_model,
+                    validation_feedback=last_feedback,
+                    failed_output=last_failed_output,
                 )
                 try:
                     raw, p_toks, c_toks = self._call_backend_sync(profile, messages, schema_model)
@@ -1123,7 +1165,8 @@ class ModelGateway:
                 except (ValidationError, ValueError, json.JSONDecodeError) as exc:
                     last_error = exc
                     fallback_reason = "schema_validation_failed"
-                    last_feedback = str(exc)[:500]
+                    last_feedback = format_validation_feedback(exc)[:MAX_VALIDATION_FEEDBACK_CHARS]
+                    last_failed_output = raw
                     continue
 
             latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
@@ -1186,6 +1229,7 @@ class ModelGateway:
         fallback_triggered = False
         fallback_reason = ""
         last_feedback: Optional[str] = None
+        last_failed_output: Optional[str] = None
         last_error: Optional[Exception] = None
         attempts = 0
 
@@ -1231,7 +1275,11 @@ class ModelGateway:
 
                 attempts += 1
                 messages = self._build_structured_messages(
-                    system_prompt, user_prompt, schema_model, validation_feedback=last_feedback
+                    system_prompt,
+                    user_prompt,
+                    schema_model,
+                    validation_feedback=last_feedback,
+                    failed_output=last_failed_output,
                 )
                 try:
                     raw, p_toks, c_toks = await self._call_backend_async(
@@ -1306,7 +1354,8 @@ class ModelGateway:
                 except (ValidationError, ValueError, json.JSONDecodeError) as exc:
                     last_error = exc
                     fallback_reason = "schema_validation_failed"
-                    last_feedback = str(exc)[:500]
+                    last_feedback = format_validation_feedback(exc)[:MAX_VALIDATION_FEEDBACK_CHARS]
+                    last_failed_output = raw
                     continue
 
             latency_ms = round((time.perf_counter() - started) * 1000.0, 2)

@@ -28,7 +28,7 @@ from langgraph.graph import END, StateGraph
 from langgraph.prebuilt import ToolNode
 from langgraph.types import interrupt
 
-from contracts.tools import TOOL_REGISTRY
+from contracts.tools import TOOL_REGISTRY, make_idempotency_key
 from exceptions import BudgetExceededError, ModelGatewayUnavailableError
 from observability.telemetry import chain_span
 from services.agent_tools import (
@@ -493,7 +493,10 @@ async def final_report_node(state: AgentState) -> dict:
                     {
                         "team_id": team_id,
                         "message": "✅ Your Startup Readiness Report is complete!",
-                        "idempotency_key": f"report-notify-{team_id}-{abs(hash(state['raw_idea']))}",
+                        "idempotency_key": make_idempotency_key(
+                            state.get("run_id") or f"run-{abs(hash(state['raw_idea']))}",
+                            "send_team_notification",
+                        ),
                     }
                 )
             except Exception:
@@ -521,7 +524,7 @@ async def dispatch_notifications_node(state: AgentState) -> dict:
     team_id = state.get("team_id", "default")
     run_id = state.get("run_id") or f"run-{abs(hash(state.get('raw_idea', '')))}"
     tool_spec = TOOL_REGISTRY["send_team_notification"]
-    idempotency_key = f"hitl-notify-{run_id}"
+    idempotency_key = make_idempotency_key(run_id, tool_spec.name)
     overall_score = float(state.get("overall_score", 0.0) or 0.0)
     message = (
         f"Startup Readiness Report approved & ready for team review "

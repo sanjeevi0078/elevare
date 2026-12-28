@@ -486,6 +486,8 @@ def test_hitl_interrupt_approve_reject_double_decision_and_tenant_isolation(
     approval_id = approval["id"]
     assert approval["status"] == "PENDING"
     assert approval["tool_name"] == "send_team_notification"
+    # Canonical `<run_id>:<tool_name>` key (identical to the SLM training data rule)
+    assert approval["idempotency_key"] == f"{run_id}:send_team_notification"
 
     # Tenant B cannot read Tenant A's run, list approvals, or decide approval (404)
     assert client.get(f"/api/v1/agent/runs/{run_id}", headers=other_tenant_auth["headers"]).status_code == 404

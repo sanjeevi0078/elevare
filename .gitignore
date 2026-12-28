@@ -37,3 +37,6 @@ Thumbs.db
 logs/
 data/*.jsonl
 data/*.jsonl.meta.jsonl
+data/slm_dataset_stats.json
+# SLM training bundles (train/valid only; never commit or ship data/test.jsonl)
+*.zip
