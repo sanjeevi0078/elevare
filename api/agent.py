@@ -140,6 +140,9 @@ def _serialize_approval(approval: ApprovalRequest) -> Dict[str, Any]:
         "tenant_id": approval.tenant_id,
         "thread_id": approval.thread_id,
         "run_id": approval.run_id,
+        "source": approval.source,
+        "mcp_run_id": approval.mcp_run_id,
+        "request_hash": approval.request_hash,
         "tool_name": approval.tool_name,
         "sanitized_args": approval.sanitized_args,
         "idempotency_key": approval.idempotency_key,
@@ -398,6 +401,21 @@ async def decide_approval_request(
         decision=request.decision,
         reason=request.reason,
     )
+    if approval.source == "mcp":
+        # Stateless MCP call: there is no LangGraph checkpoint to resume. The MCP client repeats
+        # the identical tools/call; the interceptor replays the keyed decision and the
+        # IdempotencyLedger executes it at most once (request_hash must still match).
+        return {
+            "approval": _serialize_approval(approval),
+            "run_id": None,
+            "mcp_run_id": approval.mcp_run_id,
+            "run_status": None,
+            "resume_mode": "mcp_recall",
+            "instructions": (
+                "Repeat the identical MCP tools/call (same arguments, _meta.run_id and _meta.idempotency_key)."
+                if approval.status == "APPROVED" else "Rejected: the MCP call will not execute."
+            ),
+        }
     assert_thread_belongs_to_tenant(principal.tenant_id, approval.thread_id)
 
     run = db.scalar(

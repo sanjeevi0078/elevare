@@ -278,6 +278,18 @@ def verify_postgres_schema():
     """Verify PostgreSQL connectivity and ensure tables exist (Alembic-compatible)."""
     with test_engine.connect() as conn:
         conn.execute(text("SELECT 1"))
+    # create_all never ALTERs an existing table: if a reused test DB predates a model change
+    # (e.g. Sprint 6 approval_requests.source), rebuild the ORM-owned tables from the models.
+    from sqlalchemy import inspect as sa_inspect
+
+    inspector = sa_inspect(test_engine)
+    existing = set(inspector.get_table_names())
+    drifted = [
+        t.name for t in Base.metadata.sorted_tables
+        if t.name in existing and {c["name"] for c in inspector.get_columns(t.name)} != set(t.columns.keys())
+    ]
+    if drifted:
+        Base.metadata.drop_all(bind=test_engine)
     Base.metadata.create_all(bind=test_engine)
     from services.hybrid_retriever import reset_pgvector_cache
 

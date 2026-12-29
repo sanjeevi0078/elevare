@@ -147,6 +147,16 @@ class PolicyEngine:
     def tool_policy(self, tool_name: str) -> Optional[ToolPolicy]:
         return self.document.tools.get(tool_name)
 
+    def advertised_tools(self, role: str, node: Optional[str]) -> List[str]:
+        """Registry tools this role may call from this node (discovery filter; NOT authorization:
+        every call is still fully evaluated)."""
+        allowed_in_node = None if node is None else set(self.document.nodes.get(node, []))
+        return [
+            name for name in TOOL_REGISTRY
+            if (pol := self.document.tools.get(name)) is not None and role in pol.roles
+            and (allowed_in_node is None or name in allowed_in_node)
+        ]
+
     def _decide(self, req: PolicyRequest, effect: str, rule_id: str, reasons: List[str],
                 error_code: Optional[ToolErrorCode] = None, retryable: bool = False) -> PolicyDecision:
         spec = TOOL_REGISTRY.get(req.tool_name)

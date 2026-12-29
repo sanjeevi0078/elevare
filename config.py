@@ -234,6 +234,21 @@ class Settings(BaseSettings):
     # SPRINT 5: POLICY-AS-CODE
     # ==========================================
     TOOL_POLICY_PATH: str = Field(default="policies/tool_policy.json")
+
+    # ==========================================
+    # HITL + REMOTE STATELESS STREAMABLE HTTP MCP SERVER (Sprint 6)
+    # ==========================================
+    # When True, the user who requested a Tier-2 call may not approve it (403).
+    HITL_REQUIRE_DISTINCT_APPROVER: bool = Field(default=False)
+    MCP_ENABLED: bool = Field(default=True)
+    # Browser Origins allowed to call POST /mcp (DNS-rebinding defense). Empty = CORS_ORIGINS.
+    # Requests WITHOUT an Origin header (non-browser MCP clients) are allowed.
+    MCP_ALLOWED_ORIGINS: Union[str, list[str]] = Field(default_factory=list)
+    MCP_MAX_BODY_BYTES: int = Field(default=1_048_576, ge=1024, le=16_777_216)
+    # Spec default (False): a missing MCP-Protocol-Version header means 2025-03-26.
+    # True: the header is mandatory on every post-initialize request. Unsupported values are
+    # always rejected with 400 in both modes.
+    MCP_STRICT_PROTOCOL_HEADER: bool = Field(default=False)
     UPLOAD_ALLOWED_EXTENSIONS: list[str] = Field(
         default=[".jpg", ".jpeg", ".png", ".pdf", ".doc", ".docx"]
     )
@@ -270,7 +285,7 @@ class Settings(BaseSettings):
             return Environment(v.lower())
         return v
 
-    @field_validator("CORS_ORIGINS", mode="before")
+    @field_validator("CORS_ORIGINS", "MCP_ALLOWED_ORIGINS", mode="before")
     @classmethod
     def validate_cors_origins(cls, v):
         if isinstance(v, str):
@@ -302,11 +317,20 @@ class Settings(BaseSettings):
                     "SANDBOX_BACKEND=local is a dev/test-only subprocess backend and is refused in "
                     "production; use 'docker' (gVisor runsc runtime recommended) or 'disabled'."
                 )
+            if "*" in self.mcp_allowed_origins:
+                raise ValueError("MCP_ALLOWED_ORIGINS (or CORS_ORIGINS fallback) must not contain '*' in production")
         return self
 
     # ==========================================
     # COMPUTED PROPERTIES
     # ==========================================
+    @property
+    def mcp_allowed_origins(self) -> list[str]:
+        origins = self.MCP_ALLOWED_ORIGINS or self.CORS_ORIGINS or []
+        if isinstance(origins, str):
+            origins = [origins]
+        return [o.strip().rstrip("/").lower() for o in origins if o and o.strip()]
+
     @property
     def is_production(self) -> bool:
         return self.ENVIRONMENT == Environment.PRODUCTION

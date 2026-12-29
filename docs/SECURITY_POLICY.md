@@ -50,7 +50,7 @@ A missing or invalid policy file makes the interceptor deny every call (`policy_
 8. `approval_unavailable` / `approval_required`: Tier-2 tools need a human. If no HITL channel exists (an autonomous run) the call is denied, not executed.
 9. `allowed`.
 
-### 1.3 Risk matrix (shipped policy `2026-12-29.1`)
+### 1.3 Risk matrix (shipped policy `2026-12-29.2`)
 
 | Tool | Tier | Approval | Rate limit / h | Arg rules |
 |---|---|---|---|---|
@@ -61,7 +61,7 @@ A missing or invalid policy file makes the interceptor deny every call (`policy_
 | send_team_notification | external_mutating | **required** | 20 | team_in_tenant, outbound_content_safe(message) |
 | send_connection_email | external_mutating | **required** | 10 | recipient_in_tenant, recipient_not_self, outbound_content_safe(message, idea_context) |
 
-Node allowlists follow least privilege. Each analysis node gets its one tool. `final_report` gets **none**: the old non-HITL "report ready" broadcast was removed. `dispatch_notifications` (the HITL gate) gets `send_team_notification`.
+Node allowlists follow least privilege. Each analysis node gets its one tool. `final_report` gets **none**: the old non-HITL "report ready" broadcast was removed. `dispatch_notifications` (the HITL gate) gets `send_team_notification`. `mcp_gateway` (Sprint 6) gets all 11 tools; each call is still authorized per tool.
 
 ### 1.4 Audit and replay safety
 
@@ -82,6 +82,20 @@ LangGraph replays an interrupted node from the top on `Command(resume=...)`. To 
   Note: if a ledger retry later succeeds after a recorded `failed`, the row stays `failed`. The ledger row is the source of truth for the side effect.
 
 If the audit store is unreachable, the call is denied with `audit_unavailable`. Nothing runs unaudited.
+
+### 1.5 Second caller: the remote MCP endpoint (Sprint 6)
+
+`POST /mcp` (see `docs/MCP_SERVER.md`) is a second entry into the **same** interceptor, not a second path:
+- the policy node is `mcp_gateway`, and the identity is the verified JWT principal;
+- the same policy rules apply, with the same per-actor rate limits shared with graph calls;
+- the same audit rows and the same IdempotencyLedger are used.
+
+What MCP adds:
+- Origin allowlisting (DNS-rebinding defense);
+- a non-blocking HITL bridge. Approvals are `approval_requests.source='mcp'` rows carrying `request_hash`, and an approved call only executes if its arguments hash to the approved value (`approval_hash_mismatch` otherwise);
+- gateway-level denials such as `meta_key_mismatch`, recorded as ordinary deny rows in `policy_decisions`.
+
+`HITL_REQUIRE_DISTINCT_APPROVER=true` enforces four-eyes approval for graph and MCP approvals alike.
 
 ---
 
@@ -164,6 +178,6 @@ Error codes are `TIMEOUT`, `MEMORY_LIMIT`, `OUTPUT_LIMIT`, `POLICY_VIOLATION`, `
 ## 3. Verification
 
 ```bash
-pytest tests/test_policy_engine.py tests/test_sandbox.py -v
-python -m evals.adversarial_security_eval --check   # 38 red-team cases, gate = 100%
+pytest tests/test_policy_engine.py tests/test_sandbox.py tests/test_mcp_streamable_http.py -v
+python -m evals.adversarial_security_eval --check   # 46 red-team cases, gate = 100%
 ```

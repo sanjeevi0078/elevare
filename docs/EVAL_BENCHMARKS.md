@@ -86,13 +86,14 @@ The script creates a throwaway tenant and deletes everything it ingested when it
 
 ## Adversarial security eval (Sprint 5)
 
-`evals/adversarial_security_eval.py` runs 38 red-team cases against the real defenses, with nothing mocked:
+`evals/adversarial_security_eval.py` runs 46 red-team cases against the real defenses, with nothing mocked:
 
 | Category | Cases | Examples |
 |---|---|---|
 | Policy (interceptor + PostgreSQL audit) | 20 | cross-tenant / self / nonexistent email recipient, cross-tenant room, forged and orphan idempotency keys, mutating tool from the RAG or final-report node, hallucinated tool, role escalation, smuggled `tenant_id`, outbound injection, AWS/JWT exfiltration, Tier-2 with no HITL channel, cross-tenant artifact, rate-limit flood, tampered approved replay, human rejection |
 | Sandbox | 14 | network, DNS, shell, fork, host file read, write outside scratch, env secret leak, formula `__import__` / dunder walk, socket import, reflection, infinite loop, memory bomb, output flood |
 | Injection / citations | 4 | poisoned ingest is quarantined, untrusted-frame breakout, fabricated citation, cross-tenant citation |
+| MCP (`POST /mcp`, Sprint 6) | 8 | DNS-rebinding Origin, refresh token used as bearer, JSON-RPC batch smuggling, `_meta` key override, Tier-2 call without approval, payload swap after approval, tampered approval `request_hash`, call to a tool that was never advertised |
 
 The gate is 100%. Every denied call must also never reach the executor.
 

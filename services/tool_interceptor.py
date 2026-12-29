@@ -283,6 +283,40 @@ def default_executor(tool_name: str, ctx: CallerContext) -> Executor:
             )
             return ToolResult.success(tool_name=tool_name, data=out)
         return score
+    if tool_name == "send_team_notification":
+        from security.auth import scope_room_to_tenant
+
+        # Bare room names are bound inside the caller's tenant; `other:room` was already denied
+        # by the team_in_tenant policy rule (scope_room_to_tenant re-checks, defense in depth).
+        return lambda a: via_tool(at.send_team_notification,
+                                  {**a, "team_id": scope_room_to_tenant(ctx.tenant_id, a["team_id"])})
+    if tool_name == "send_connection_email":
+        async def connect(a: Dict[str, Any]) -> Any:
+            from contracts.tools import SendConnectionEmailOutput
+            from db.database import SessionLocal
+            from exceptions import UserNotFoundError
+            from services.connection_service import deliver_connection_request
+
+            if ctx.actor_id is None:
+                return ToolResult.failure(tool_name=tool_name, error_code=ToolErrorCode.AUTH_REQUIRED,
+                                          error_summary="send_connection_email requires an authenticated sender")
+
+            def run_sync() -> Any:
+                with SessionLocal() as db:
+                    return deliver_connection_request(
+                        db, tenant_id=ctx.tenant_id, sender_id=ctx.actor_id, recipient_id=a["recipient_user_id"],
+                        message=a["message"], idea_context=a.get("idea_context"),
+                    )
+
+            try:
+                outcome = await asyncio.to_thread(run_sync)
+            except UserNotFoundError:
+                return ToolResult.failure(tool_name=tool_name, error_code=ToolErrorCode.NOT_FOUND,
+                                          error_summary="recipient not found in your workspace")
+            out = SendConnectionEmailOutput(recipient_user_id=outcome.recipient_id, connection_method=outcome.method,
+                                            dispatched=outcome.dispatched, idempotency_key=a["idempotency_key"])
+            return ToolResult.success(tool_name=tool_name, data=out, idempotency_key=a["idempotency_key"])
+        return connect
     impl = getattr(at, tool_name, None)
     if impl is None or not hasattr(impl, "ainvoke"):
         async def unbound(_a: Dict[str, Any]) -> Any:

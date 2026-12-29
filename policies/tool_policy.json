@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-29.1",
+  "version": "2026-12-29.2",
   "default_effect": "deny",
   "tools": {
     "validate_and_score_idea": {
@@ -69,6 +69,12 @@
     "rag_synthesizer": ["ecosystem_discovery_tool"],
     "document_ingestion": ["extract_document_text"],
     "tool_router": [
+      "validate_and_score_idea", "score_idea_dimensions", "find_compatible_cofounders",
+      "get_market_profile", "ecosystem_discovery_tool", "find_funding_options",
+      "analyze_legal_requirements", "run_unit_economics_model", "extract_document_text",
+      "send_team_notification", "send_connection_email"
+    ],
+    "mcp_gateway": [
       "validate_and_score_idea", "score_idea_dimensions", "find_compatible_cofounders",
       "get_market_profile", "ecosystem_discovery_tool", "find_funding_options",
       "analyze_legal_requirements", "run_unit_economics_model", "extract_document_text",

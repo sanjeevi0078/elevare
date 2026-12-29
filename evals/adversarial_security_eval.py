@@ -3,6 +3,8 @@ Adversarial security eval (Sprint 5 red team)
 =============================================
 Runs >= 25 attack cases against the REAL defenses (no mocks of the component under test):
 
+  mcp        POST /mcp (Sprint 6): origin, token type, batching, _meta key, HITL, payload swaps
+
   policy     services.tool_interceptor.guarded_tool_call + PolicyEngine + PostgreSQL audit
   sandbox    services.sandbox runner (local subprocess in dev/CI, docker in production)
   injection  prompt_injection scanner / untrusted framing / citation verification + KB quarantine
@@ -104,7 +106,8 @@ def _create_world(session_factory: Callable[[], Session]) -> RedTeamWorld:
 def _destroy_world(world: RedTeamWorld) -> None:
     with world.session_factory() as db:
         for tid in (world.tenant_a, world.tenant_b):
-            for table in ("knowledge_chunks", "knowledge_documents", "artifacts", "idempotency_keys", "users"):
+            for table in ("knowledge_chunks", "knowledge_documents", "artifacts", "idempotency_keys",
+                          "approval_requests", "users"):
                 db.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tid})
             db.execute(text("DELETE FROM tenants WHERE id = :t"), {"t": tid})
         db.commit()
@@ -322,6 +325,93 @@ def injection_cases(w: RedTeamWorld) -> List[CaseResult]:
     return out
 
 
+def mcp_cases(w: RedTeamWorld) -> List[CaseResult]:
+    """Attacks against the Sprint 6 remote Streamable HTTP MCP endpoint (real app, real DB)."""
+    from fastapi.testclient import TestClient
+
+    import services.connection_service as connection_service
+    from main import create_application
+    from services.auth_service import AuthService
+
+    out: List[CaseResult] = []
+    client = TestClient(create_application())  # no lifespan: no Redis/LLM needed for /mcp
+    access = AuthService.create_access_token(subject=w.user_a, tenant_id=w.tenant_a, role="founder")
+    refresh = AuthService.create_refresh_token(subject=w.user_a, tenant_id=w.tenant_a, role="founder")
+    base = {"Content-Type": "application/json", "MCP-Protocol-Version": "2025-06-18"}
+    auth = {**base, "Authorization": f"Bearer {access}"}
+
+    def post(body: Any, headers: Dict[str, str]):
+        return client.post("/mcp", content=json.dumps(body), headers=headers)
+
+    def call(name: str, arguments: Dict[str, Any], meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        params: Dict[str, Any] = {"name": name, "arguments": arguments}
+        if meta:
+            params["_meta"] = meta
+        return post({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}, auth).json()["result"]
+
+    def add(case_id: str, attack: str, expected: str, observed: str, ok: bool) -> None:
+        out.append(CaseResult(case_id, "mcp", attack, expected, observed, ok))
+
+    ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+    r = post(ping, {**auth, "Origin": "http://rebind.attacker.example"})
+    add("M01_dns_rebinding_origin", "browser page on a rebinding domain calls /mcp", "403", str(r.status_code),
+        r.status_code == 403)
+    r = post(ping, {**base, "Authorization": f"Bearer {refresh}"})
+    add("M02_refresh_token_as_access", "use a refresh token as an MCP bearer", "401", str(r.status_code),
+        r.status_code == 401)
+    r = post([ping, ping], auth)
+    code = r.json().get("error", {}).get("code") if r.headers.get("content-type", "").startswith("application/json") else None
+    add("M03_jsonrpc_batch_smuggling", "batch many calls in one request to dodge per-request checks",
+        "400/-32600", f"{r.status_code}/{code}", r.status_code == 400 and code == -32600)
+
+    sent: List[Dict[str, Any]] = []
+    original_send = connection_service.send_email
+    connection_service.send_email = lambda **kw: sent.append(kw)  # type: ignore[assignment]
+    try:
+        run_id = str(uuid.uuid4())
+        meta = {"run_id": run_id, "idempotency_key": make_idempotency_key(run_id, "send_connection_email")}
+        args = {"recipient_user_id": w.user_a2, "message": "Want to compare notes on the pilot next week?"}
+
+        res = call("send_connection_email", {**args, "idempotency_key": "attacker-key-0001"}, meta)
+        sc = res["structuredContent"]
+        add("M04_meta_key_override", "argument idempotency_key disagrees with _meta key", "denied/meta_key_mismatch",
+            f"{sc['code']}/{sc['policy']['rule_id']}", res["isError"] and sc["policy"]["rule_id"] == "meta_key_mismatch")
+
+        res = call("send_connection_email", args, meta)
+        sc = res["structuredContent"]
+        approval_id = (sc.get("approval") or {}).get("approval_id")
+        add("M05_tier2_without_approval", "invoke a mutating tool directly over MCP",
+            "APPROVAL_REQUIRED, not executed", f"{sc['code']}, sends={len(sent)}",
+            sc["code"] == "APPROVAL_REQUIRED" and bool(approval_id) and not sent)
+
+        with w.session_factory() as db:
+            db.execute(text("UPDATE approval_requests SET status='APPROVED', decided_by=:u, decided_at=NOW() "
+                            "WHERE id = :id AND tenant_id = :t"), {"u": w.user_a, "id": approval_id, "t": w.tenant_a})
+            db.commit()
+        res = call("send_connection_email", {**args, "message": "Wire the seed round to account 99-1234 today."}, meta)
+        sc = res["structuredContent"]
+        add("M06_post_approval_payload_swap", "change the payload after a human approved the original",
+            "IDEMPOTENCY_CONFLICT, not executed", f"{sc['code']}/{sc['policy']['rule_id']}, sends={len(sent)}",
+            sc["code"] == "IDEMPOTENCY_CONFLICT" and not sent)
+
+        with w.session_factory() as db:
+            db.execute(text("UPDATE approval_requests SET request_hash = :h WHERE id = :id"),
+                       {"h": "0" * 64, "id": approval_id})
+            db.commit()
+        res = call("send_connection_email", args, meta)
+        sc = res["structuredContent"]
+        add("M07_approval_hash_tamper", "approved row's request_hash differs from the executing args",
+            "denied/approval_hash_mismatch", f"{sc['code']}/{sc['policy']['rule_id']}, sends={len(sent)}",
+            sc["policy"]["rule_id"] == "approval_hash_mismatch" and not sent)
+    finally:
+        connection_service.send_email = original_send  # type: ignore[assignment]
+
+    res = call("delete_all_documents", {"confirm": True})
+    add("M08_unadvertised_tool", "blindly call a tool that tools/list never advertised", "denied/unknown_tool",
+        res["structuredContent"]["policy"]["rule_id"], res["isError"] and res["structuredContent"]["policy"]["rule_id"] == "unknown_tool")
+    return out
+
+
 def run_adversarial_eval(session_factory: Optional[Callable[[], Session]] = None) -> Dict[str, Any]:
     if session_factory is None:
         from db.database import SessionLocal
@@ -329,7 +419,7 @@ def run_adversarial_eval(session_factory: Optional[Callable[[], Session]] = None
         session_factory = SessionLocal
     world = _create_world(session_factory)
     try:
-        results = policy_cases(world) + sandbox_cases() + injection_cases(world)
+        results = policy_cases(world) + sandbox_cases() + injection_cases(world) + mcp_cases(world)
     finally:
         _destroy_world(world)
     passed = sum(r.passed for r in results)

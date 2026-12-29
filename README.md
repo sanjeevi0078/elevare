@@ -27,35 +27,41 @@ Each step reads and adds to one typed state, so the report can use everything fo
 
 ## Use its tools from another AI
 
-Elevare also runs as an [MCP](https://modelcontextprotocol.io) server, so a client such as Claude Desktop can call its seven tools directly:
+Elevare also runs as an [MCP](https://modelcontextprotocol.io) server, so an MCP client can call its 11 tools directly. Tools that send messages need a person to approve them first:
 
 | Tool | What it does |
 |---|---|
 | `validate_and_score_idea` | Refines an idea and scores it from 0 to 5 |
+| `score_idea_dimensions` | Scores an idea on each dimension, with reasons |
 | `find_compatible_cofounders` | Lists people whose skills and interests fit |
 | `get_market_profile` | Reads market interest from Google Trends |
 | `ecosystem_discovery_tool` | Answers startup questions from a small document library |
 | `find_funding_options` | Suggests funding routes for a stage and sector |
 | `analyze_legal_requirements` | Lists legal points to check |
-| `send_team_notification` | Posts an update to a team's live chat |
+| `run_unit_economics_model` | Works out LTV, CAC payback, runway and market size in a sandbox |
+| `extract_document_text` | Reads text from an uploaded PDF in a sandbox |
+| `send_team_notification` | Posts an update to a team's live chat (needs approval) |
+| `send_connection_email` | Sends an introduction to a cofounder in your workspace (needs approval) |
 
 <details>
-<summary><b>Connect Claude Desktop</b></summary>
+<summary><b>Connect an MCP client</b></summary>
 <br>
 
-Start the API first, then add this to `claude_desktop_config.json`:
+The production MCP server is the remote, stateless Streamable HTTP endpoint `POST /mcp`. It needs an Elevare access token, and every call goes through the policy interceptor. See [docs/MCP_SERVER.md](docs/MCP_SERVER.md).
 
 ```json
 {
   "mcpServers": {
     "elevare": {
-      "command": "/path/to/elevare/.venv/bin/python",
-      "args": ["/path/to/elevare/mcp_server.py"],
-      "env": { "GROQ_API_KEY": "your-key" }
+      "type": "http",
+      "url": "https://your-elevare-host/mcp",
+      "headers": { "Authorization": "Bearer <elevare access token>" }
     }
   }
 }
 ```
+
+`mcp_server.py` is a deprecated stdio shim for local development only. It refuses to run in production and needs `ELEVARE_MCP_TOKEN`.
 
 </details>
 
@@ -96,7 +102,7 @@ Fifty tests cover the workflow, tools, chat, matching, login and validation. The
 api/            FastAPI routers
 services/       workflow, tools, matching, document library
 startup_docs/   the guides the assistant answers from
-mcp_server.py   MCP server
+mcp_server.py   dev-only stdio shim (production MCP: POST /mcp)
 tests/          test suite
 docs/           deployment, Docker and troubleshooting guides
 docs/devlog/    notes written while building, kept as they were

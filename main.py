@@ -41,6 +41,7 @@ from api.auth import router as auth_router
 from api.events import router as events_router
 from api.admin import router as admin_router
 from api.policy import router as policy_router
+from api.mcp import router as mcp_router
 
 
 # ==========================================
@@ -186,6 +187,8 @@ def create_application() -> FastAPI:
     app.include_router(mentor_router, prefix="/api/v1", tags=["AI Mentor"])
     app.include_router(admin_router, prefix="/api/v1", tags=["Admin - Knowledge Base"])
     app.include_router(policy_router, prefix="/api/v1", tags=["Admin - Policy"])
+    # Sprint 6: remote stateless Streamable HTTP MCP server (path freed in Sprint 1)
+    app.include_router(mcp_router)
     
     # Mount static files
     static_dir = Path(__file__).parent / "static"

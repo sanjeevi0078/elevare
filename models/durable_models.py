@@ -164,7 +164,23 @@ class ApprovalRequest(Base):
             "status IN ('PENDING', 'APPROVED', 'REJECTED', 'EXPIRED')",
             name="ck_approval_status_valid",
         ),
+        CheckConstraint("source IN ('agent_graph', 'mcp')", name="ck_approval_source_valid"),
+        # Sprint 6: graph approvals keep their durable run + thread; MCP approvals have neither
+        # (stateless HTTP) and are keyed on the caller-supplied run id + the request hash instead.
+        CheckConstraint(
+            "(source = 'agent_graph' AND run_id IS NOT NULL AND thread_id IS NOT NULL AND mcp_run_id IS NULL)"
+            " OR (source = 'mcp' AND run_id IS NULL AND mcp_run_id IS NOT NULL AND request_hash IS NOT NULL)",
+            name="ck_approval_source_shape",
+        ),
         Index("ix_approval_tenant_status", "tenant_id", "status"),
+        Index(
+            "uq_approval_tenant_mcp_run_key",
+            "tenant_id",
+            "mcp_run_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("source = 'mcp'"),
+        ),
     )
 
     id: Mapped[str] = mapped_column(
@@ -173,10 +189,16 @@ class ApprovalRequest(Base):
     tenant_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("tenants.id", ondelete="RESTRICT"), index=True, nullable=False
     )
-    thread_id: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
-    run_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("agent_runs.id", ondelete="CASCADE"), index=True, nullable=False
+    thread_id: Mapped[Optional[str]] = mapped_column(String(255), index=True, nullable=True)
+    run_id: Mapped[Optional[str]] = mapped_column(
+        String(36), ForeignKey("agent_runs.id", ondelete="CASCADE"), index=True, nullable=True
     )
+    source: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="agent_graph", server_default="agent_graph"
+    )
+    mcp_run_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    # SHA-256 of the canonical tool arguments the human saw (services.policy_engine.args_sha256).
+    request_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     tool_name: Mapped[str] = mapped_column(String(100), nullable=False)
     sanitized_args: Mapped[Dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)

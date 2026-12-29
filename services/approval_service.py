@@ -17,9 +17,11 @@ from typing import Any, Dict, List, Literal, Optional
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from exceptions import ConflictError, NotFoundError
+from config import settings
+from exceptions import AuthorizationError, ConflictError, NotFoundError
 from models.durable_models import ApprovalRequest
 from services.model_gateway import scrub_pii
+from services.policy_engine import args_sha256
 
 
 def _sanitize_args(args: Dict[str, Any]) -> Dict[str, Any]:
@@ -60,12 +62,13 @@ class ApprovalService:
             text(
                 """
                 INSERT INTO approval_requests (
-                    id, tenant_id, thread_id, run_id, tool_name,
-                    sanitized_args, idempotency_key, status, requested_by, created_at
+                    id, tenant_id, thread_id, run_id, source, tool_name,
+                    sanitized_args, request_hash, idempotency_key, status, requested_by, created_at
                 )
                 VALUES (
-                    :id, :tenant_id, :thread_id, :run_id, :tool_name,
-                    CAST(:sanitized_args AS jsonb), :idempotency_key, 'PENDING', :requested_by, NOW()
+                    :id, :tenant_id, :thread_id, :run_id, 'agent_graph', :tool_name,
+                    CAST(:sanitized_args AS jsonb), :request_hash, :idempotency_key, 'PENDING',
+                    :requested_by, NOW()
                 )
                 ON CONFLICT (tenant_id, run_id, idempotency_key) DO NOTHING
                 """
@@ -77,6 +80,7 @@ class ApprovalService:
                 "run_id": run_id,
                 "tool_name": tool_name,
                 "sanitized_args": json.dumps(sanitized, default=str),
+                "request_hash": args_sha256(args or {}),
                 "idempotency_key": idempotency_key,
                 "requested_by": requested_by,
             },
@@ -92,6 +96,70 @@ class ApprovalService:
         )
         assert row is not None
         return row
+
+    @staticmethod
+    def create_or_get_pending_mcp(
+        db: Session,
+        *,
+        tenant_id: str,
+        mcp_run_id: str,
+        tool_name: str,
+        args: Dict[str, Any],
+        idempotency_key: str,
+        requested_by: int,
+    ) -> ApprovalRequest:
+        """Idempotently persist a PENDING approval for a stateless MCP `tools/call` (Sprint 6).
+
+        Keyed on `(tenant_id, mcp_run_id, idempotency_key) WHERE source='mcp'`; a re-call before
+        the decision returns the SAME row. `request_hash` pins the exact arguments approved.
+        """
+        db.execute(
+            text(
+                """
+                INSERT INTO approval_requests (
+                    id, tenant_id, thread_id, run_id, source, mcp_run_id, tool_name,
+                    sanitized_args, request_hash, idempotency_key, status, requested_by, created_at
+                )
+                VALUES (
+                    :id, :tenant_id, NULL, NULL, 'mcp', :mcp_run_id, :tool_name,
+                    CAST(:sanitized_args AS jsonb), :request_hash, :idempotency_key, 'PENDING',
+                    :requested_by, NOW()
+                )
+                ON CONFLICT (tenant_id, mcp_run_id, idempotency_key) WHERE source = 'mcp' DO NOTHING
+                """
+            ),
+            {
+                "id": str(uuid.uuid4()),
+                "tenant_id": tenant_id,
+                "mcp_run_id": mcp_run_id,
+                "tool_name": tool_name,
+                "sanitized_args": json.dumps(_sanitize_args(args), default=str),
+                "request_hash": args_sha256(args or {}),
+                "idempotency_key": idempotency_key,
+                "requested_by": requested_by,
+            },
+        )
+        db.commit()
+        row = ApprovalService.get_for_mcp(
+            db, tenant_id=tenant_id, mcp_run_id=mcp_run_id, idempotency_key=idempotency_key
+        )
+        assert row is not None
+        return row
+
+    @staticmethod
+    def get_for_mcp(
+        db: Session, *, tenant_id: str, mcp_run_id: str, idempotency_key: str
+    ) -> Optional[ApprovalRequest]:
+        return db.scalar(
+            select(ApprovalRequest)
+            .where(
+                ApprovalRequest.tenant_id == tenant_id,
+                ApprovalRequest.source == "mcp",
+                ApprovalRequest.mcp_run_id == mcp_run_id,
+                ApprovalRequest.idempotency_key == idempotency_key,
+            )
+            .execution_options(populate_existing=True)
+        )
 
     @staticmethod
     def list_for_tenant(
@@ -139,6 +207,17 @@ class ApprovalService:
         - Raises 409 ConflictError if already decided (blocks concurrent double-click resumes).
         """
         new_status = "APPROVED" if decision == "approve" else "REJECTED"
+        if settings.HITL_REQUIRE_DISTINCT_APPROVER:
+            pending = db.scalar(
+                select(ApprovalRequest).where(
+                    ApprovalRequest.id == approval_id,
+                    ApprovalRequest.tenant_id == tenant_id,
+                )
+            )
+            if pending is not None and pending.status == "PENDING" and pending.requested_by == decided_by:
+                raise AuthorizationError(
+                    message="HITL_REQUIRE_DISTINCT_APPROVER is enabled: the requester cannot decide their own approval"
+                )
 
         updated = db.execute(
             text(
