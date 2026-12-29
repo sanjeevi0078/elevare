@@ -64,6 +64,11 @@ services:
       - ALLOW_REMOTE_PUBLIC_LLM=${ALLOW_REMOTE_PUBLIC_LLM:-false}
       - EMBEDDING_MODE=${EMBEDDING_MODE:-lexical}
       - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-http://phoenix:6006/v1/traces}
+      # auto = local subprocess sandbox in development; docker in production. This service
+      # NEVER mounts the Docker socket, so in production it fails closed (SANDBOX_UNAVAILABLE)
+      # until the isolated Sandbox Runner service is deployed (docs/SECURITY_POLICY.md).
+      # SANDBOX_BACKEND=local with ENVIRONMENT=production is refused at startup.
+      - SANDBOX_BACKEND=${SANDBOX_BACKEND:-auto}
     depends_on:
       db:
         condition: service_healthy
@@ -75,6 +80,61 @@ services:
       - elevare-network
     command: python -m workers.agent_worker
     restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # DEV-ONLY: worker that runs sandbox jobs in hardened sibling containers.
+  # Opt-in only:  docker compose --profile dev-sandbox up worker-sandbox-dev
+  # (stop the default `worker` first; both consume the same stream group).
+  # Mounting /var/run/docker.sock is root-equivalent on the host. It is accepted
+  # ONLY for local development and is never part of the default/production stack.
+  # Production: gVisor (runsc) + separate Sandbox Runner service, see SECURITY_POLICY.md.
+  # ---------------------------------------------------------------------------
+  worker-sandbox-dev:
+    profiles: ["dev-sandbox"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: dev-sandbox
+    container_name: elevare-agent-worker-sandbox-dev
+    volumes:
+      - .:/app
+      - /var/run/docker.sock:/var/run/docker.sock
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      - REDIS_URL=redis://redis:6379/0
+      - ENVIRONMENT=development  # pinned: never interpolated, so this profile cannot run as production
+      - LLM_PROVIDER=${LLM_PROVIDER:-mock}
+      - LLM_BASE_URL=${LLM_BASE_URL:-http://host.docker.internal:8080/v1}
+      - EMBEDDING_MODE=${EMBEDDING_MODE:-lexical}
+      - SANDBOX_BACKEND=docker
+      - SANDBOX_IMAGE=elevare-sandbox:latest
+      - SANDBOX_DOCKER_RUNTIME=${SANDBOX_DOCKER_RUNTIME:-}  # set to runsc if gVisor is installed locally
+    group_add:
+      - "${DOCKER_SOCKET_GID:-0}"
+    depends_on:
+      sandbox-image:
+        condition: service_completed_successfully
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - elevare-network
+    command: python -m workers.agent_worker
+    restart: "no"
+
+  # Builds the guest image (no app code, no secrets) used by the docker backend. DEV-ONLY.
+  sandbox-image:
+    profiles: ["dev-sandbox"]
+    image: elevare-sandbox:latest
+    build:
+      context: ./sandbox
+      dockerfile: Dockerfile.sandbox
+    entrypoint: ["python", "-c", "print('elevare-sandbox image ready')"]
+    network_mode: none
+    restart: "no"
 
   # ---------------------------------------------------------------------------
   # Database (PostgreSQL + pgvector)

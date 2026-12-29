@@ -525,6 +525,14 @@ SEEN_TOOL_REQUESTS = {
         "Email user {uid} and introduce me: {message}",
         "Send a connection request to candidate #{uid} saying: {message}",
     ],
+    "run_unit_economics_model": [
+        "Run the numbers for me: we charge ${arpu}/month at {gm}% gross margin, churn is {churn}% a month and CAC is ${cac}. We have ${cash} in the bank and burn ${burn} monthly.{market}",
+        "What are my LTV to CAC and runway? ARPU ${arpu}, margin {gm}%, monthly churn {churn}%, CAC ${cac}, cash ${cash}, burn ${burn} a month.{market}",
+    ],
+    "extract_document_text": [
+        "Can you read the PDF I uploaded ({artifact_id}) and pull out the text from the first {pages} pages?",
+        "Grab the text out of my uploaded deck {artifact_id}, just the first {pages} pages please.",
+    ],
 }
 HELDOUT_TOOL_REQUESTS = {
     "validate_and_score_idea": ["Sanity-check and rate the following concept for me -> {idea}"],
@@ -536,6 +544,10 @@ HELDOUT_TOOL_REQUESTS = {
     "analyze_legal_requirements": ["Compliance obligations for a {domain} venture operating from {jurisdiction}?"],
     "send_team_notification": ["Broadcast to the {team} channel the following: {message}"],
     "send_connection_email": ["Reach out by email to member number {uid} on my behalf. Message: {message}"],
+    "run_unit_economics_model": [
+        "Unit-economics check -> revenue per account {arpu} USD monthly; margin {gm} percent; attrition {churn} percent monthly; acquisition cost {cac} USD; reserves {cash} USD; outflow {burn} USD monthly.{market}"
+    ],
+    "extract_document_text": ["Extract the contents of uploaded file {artifact_id}; cap at {pages} pages."],
 }
 
 SEEN_KB_TOPICS_FOR_TOOLS = ["SAFE notes", "founder vesting cliffs", "pricing a B2B pilot", "board meeting cadence", "reducing burn rate"]
@@ -583,7 +595,7 @@ SEEN_KNOWLEDGE = [
         "answer": "The norm is four-year vesting with a one-year cliff {c0}. The cliff protects everyone: a founder who leaves in the first year walks away without those unvested shares, which return to the company {c1}.",
     },
     {
-        "topic": "unit_economics", "signature": ["LTV", "CAC"], "source": "growth_metrics.md",
+        "topic": "unit_economics", "signature": ["LTV", "CAC payback", "customer acquisition cost"], "source": "growth_metrics.md",
         "questions": ["When is paid acquisition worth it?", "what LTV to CAC ratio should we target"],
         "facts": [
             "Paid acquisition is generally sustainable when lifetime value is at least three times customer acquisition cost.",

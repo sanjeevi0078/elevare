@@ -520,6 +520,26 @@ def tool_call_for(tool: str, rng: random.Random, pool: Pool, *, k_override: Opti
         uid, msg = rng.randint(2, 480), rng.choice(pool.intro_messages)
         text = template.format(uid=uid, message=msg)
         args = {"recipient_user_id": uid, "message": msg, "idempotency_key": make_idempotency_key(run_id, tool)}
+    elif tool == "run_unit_economics_model":
+        nums = {"arpu": rng.choice([19, 29, 49, 79, 120, 450]), "gm": rng.choice([55, 65, 72, 80, 88]),
+                "churn": rng.choice([1.5, 2, 3, 4.5, 6, 8]), "cac": rng.choice([90, 250, 400, 900, 2400]),
+                "cash": rng.choice([150000, 400000, 750000, 1200000, 3000000]),
+                "burn": rng.choice([20000, 45000, 60000, 90000, 140000])}
+        customers = rng.choice([None, 50000, 200000, 1500000])
+        if pool is HELDOUT:
+            market = f" Addressable accounts: {customers}." if customers else ""
+        else:
+            market = f" There are about {customers:,} potential customers." if customers else ""
+        text = template.format(market=market, **nums)
+        args = {"arpu_monthly": nums["arpu"], "gross_margin_pct": nums["gm"], "monthly_churn_pct": nums["churn"],
+                "cac": nums["cac"], "cash_on_hand": nums["cash"], "monthly_net_burn": nums["burn"]}
+        if customers:
+            args["total_addressable_customers"] = customers
+    elif tool == "extract_document_text":
+        artifact_id = str(uuid.UUID(int=rng.getrandbits(128), version=4))
+        pages = rng.choice([5, 10, 20, 40])
+        text = template.format(artifact_id=artifact_id, pages=pages)
+        args = {"artifact_id": artifact_id, "max_pages": pages}
     else:
         raise KeyError(tool)
     return build_router_user_prompt(run_id, text), args, slots
@@ -538,6 +558,8 @@ def _bad_tool_variants() -> Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]
         "analyze_legal_requirements": lambda a: {"domain": a["domain"], "location": a["jurisdiction"]},
         "ecosystem_discovery_tool": lambda a: {**a, "top_k": 25},
         "score_idea_dimensions": lambda a: {"idea": a["raw_idea_text"], **{k: v for k, v in a.items() if k != "raw_idea_text"}},
+        "run_unit_economics_model": lambda a: {**a, "gross_margin_pct": f"{a['gross_margin_pct']}%"},
+        "extract_document_text": lambda a: {**a, "artifact_id": "art-" + a["artifact_id"].split("-")[0]},
     }
 
 

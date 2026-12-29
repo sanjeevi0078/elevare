@@ -57,6 +57,7 @@ from models.memory_models import (  # noqa: E402, F401
     KnowledgeChunk,
     KnowledgeDocument,
 )
+from models.policy_models import PolicyDecisionRecord  # noqa: E402, F401
 from models.user_models import Skill, Tenant, User  # noqa: E402
 from services.auth_service import AuthService  # noqa: E402
 
@@ -243,7 +244,7 @@ def _truncate_all_tables():
         conn.execute(
             text(
                 "TRUNCATE TABLE knowledge_chunks, knowledge_documents, episodic_memories, artifacts, "
-                "agent_run_events, approval_requests, idempotency_keys, "
+                "agent_run_events, approval_requests, idempotency_keys, policy_decisions, "
                 "agent_runs, user_skills, skills, users, tenants RESTART IDENTITY CASCADE"
             )
         )

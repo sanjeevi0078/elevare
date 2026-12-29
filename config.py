@@ -212,6 +212,28 @@ class Settings(BaseSettings):
     # FILE STORAGE
     # ==========================================
     UPLOAD_MAX_SIZE_MB: int = Field(default=10)
+
+    # ==========================================
+    # SPRINT 5: ISOLATED CODE-EXECUTION SANDBOX
+    # ==========================================
+    # auto -> "docker" in production, "local" otherwise. "local" is a dev/test-only
+    # subprocess backend (defense in depth, NOT an isolation boundary) and is refused at
+    # startup when ENVIRONMENT=production. See docs/SECURITY_POLICY.md.
+    SANDBOX_BACKEND: Literal["auto", "docker", "local", "disabled"] = Field(default="auto")
+    SANDBOX_IMAGE: str = Field(default="elevare-sandbox:latest")
+    SANDBOX_DOCKER_RUNTIME: Optional[str] = Field(
+        default=None, description="OCI runtime for sandbox containers, e.g. 'runsc' (gVisor) in production."
+    )
+    SANDBOX_TIMEOUT_SECONDS: float = Field(default=10.0, gt=0.0, le=120.0)
+    SANDBOX_MEMORY_MB: int = Field(default=256, ge=64, le=4096)
+    SANDBOX_CPUS: float = Field(default=0.5, gt=0.0, le=4.0)
+    SANDBOX_PIDS_LIMIT: int = Field(default=64, ge=8, le=1024)
+    SANDBOX_MAX_OUTPUT_BYTES: int = Field(default=2_000_000, ge=1024, le=32_000_000)
+
+    # ==========================================
+    # SPRINT 5: POLICY-AS-CODE
+    # ==========================================
+    TOOL_POLICY_PATH: str = Field(default="policies/tool_policy.json")
     UPLOAD_ALLOWED_EXTENSIONS: list[str] = Field(
         default=[".jpg", ".jpeg", ".png", ".pdf", ".doc", ".docx"]
     )
@@ -275,6 +297,11 @@ class Settings(BaseSettings):
                 raise ValueError("SECRET_KEY must be a secure random key (>=32 chars) in production")
             if "CHANGE_THIS" in self.JWT_SECRET_KEY or len(self.JWT_SECRET_KEY) < 32:
                 raise ValueError("JWT_SECRET_KEY must be a secure random key (>=32 chars) in production")
+            if self.SANDBOX_BACKEND == "local":
+                raise ValueError(
+                    "SANDBOX_BACKEND=local is a dev/test-only subprocess backend and is refused in "
+                    "production; use 'docker' (gVisor runsc runtime recommended) or 'disabled'."
+                )
         return self
 
     # ==========================================

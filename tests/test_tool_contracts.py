@@ -35,7 +35,7 @@ from db.database import build_database_urls
 
 def test_all_registered_tools_export_valid_json_schema_and_routing_metadata():
     schemas = export_all_tool_schemas()
-    assert len(schemas) == len(TOOL_REGISTRY) == 9
+    assert len(schemas) == len(TOOL_REGISTRY) == 11
 
     for schema in schemas:
         assert schema["name"] in TOOL_REGISTRY

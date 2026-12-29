@@ -14,6 +14,7 @@ Large tool outputs, reports, and context blobs are stored out-of-band in the
 
 from __future__ import annotations
 
+import base64
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -29,6 +30,7 @@ from services.hybrid_retriever import sha256_text
 ArtifactType = Literal["tool_output", "report", "document", "context_blob"]
 
 ARTIFACT_URI_PREFIX = "artifact://"
+PDF_DATA_URI_PREFIX = "data:application/pdf;base64,"
 DEFAULT_PREVIEW_CHARS = 280
 
 
@@ -195,6 +197,41 @@ class ArtifactStore:
             run_id=row["run_id"],
             expires_at=row["expires_at"],
         )
+
+    # ------------------------------------------------------------------ binary documents
+
+    def put_pdf(
+        self,
+        db: Session,
+        *,
+        tenant_id: str,
+        data: bytes,
+        filename: str,
+        run_id: Optional[str] = None,
+        ttl_seconds: Optional[int] = None,
+    ) -> ArtifactRef:
+        """Store an uploaded PDF (base64 data URI) as a tenant-scoped `document` artifact.
+
+        Bytes are never parsed here: text extraction runs only inside the sandbox.
+        """
+        if not data.startswith(b"%PDF-"):
+            raise ValueError("Uploaded file is not a PDF (missing %PDF- header)")
+        return self.put(
+            db,
+            tenant_id=tenant_id,
+            payload=PDF_DATA_URI_PREFIX + base64.b64encode(data).decode("ascii"),
+            artifact_type="document",
+            run_id=run_id,
+            ttl_seconds=ttl_seconds,
+            metadata={"filename": filename[:255], "media_type": "application/pdf", "bytes": len(data)},
+        )
+
+    def get_pdf_bytes(self, db: Session, *, tenant_id: str, artifact_id: str) -> Optional[bytes]:
+        """Return the PDF bytes of a tenant-owned document artifact, or None (missing / other tenant / not a PDF)."""
+        art = self.get(db, tenant_id=tenant_id, artifact_id=artifact_id)
+        if art is None or not art.payload_text.startswith(PDF_DATA_URI_PREFIX):
+            return None
+        return base64.b64decode(art.payload_text[len(PDF_DATA_URI_PREFIX):], validate=True)
 
     def delete(self, db: Session, *, tenant_id: str, artifact_id: str) -> bool:
         row = db.execute(

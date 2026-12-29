@@ -1,0 +1,78 @@
+{
+  "version": "2026-12-29.1",
+  "default_effect": "deny",
+  "tools": {
+    "validate_and_score_idea": {
+      "tier": "read_only", "roles": ["founder", "admin"],
+      "rate_limit": {"max_calls": 120, "window_seconds": 3600}
+    },
+    "score_idea_dimensions": {
+      "tier": "read_only", "roles": ["founder", "admin"],
+      "rate_limit": {"max_calls": 120, "window_seconds": 3600}
+    },
+    "find_compatible_cofounders": {
+      "tier": "read_only", "roles": ["founder", "admin"],
+      "rate_limit": {"max_calls": 60, "window_seconds": 3600}
+    },
+    "get_market_profile": {
+      "tier": "read_only", "roles": ["founder", "admin"],
+      "rate_limit": {"max_calls": 120, "window_seconds": 3600}
+    },
+    "ecosystem_discovery_tool": {
+      "tier": "read_only", "roles": ["founder", "admin"],
+      "rate_limit": {"max_calls": 120, "window_seconds": 3600}
+    },
+    "find_funding_options": {
+      "tier": "read_only", "roles": ["founder", "admin"],
+      "rate_limit": {"max_calls": 120, "window_seconds": 3600}
+    },
+    "analyze_legal_requirements": {
+      "tier": "read_only", "roles": ["founder", "admin"],
+      "rate_limit": {"max_calls": 120, "window_seconds": 3600}
+    },
+    "run_unit_economics_model": {
+      "tier": "read_only", "roles": ["founder", "admin"],
+      "rate_limit": {"max_calls": 60, "window_seconds": 3600}
+    },
+    "extract_document_text": {
+      "tier": "read_only", "roles": ["founder", "admin"],
+      "rate_limit": {"max_calls": 30, "window_seconds": 3600},
+      "arg_rules": [{"rule": "artifact_in_tenant", "arg": "artifact_id"}]
+    },
+    "send_team_notification": {
+      "tier": "external_mutating", "roles": ["founder", "admin"], "approval": "required",
+      "rate_limit": {"max_calls": 20, "window_seconds": 3600},
+      "arg_rules": [
+        {"rule": "team_in_tenant", "arg": "team_id"},
+        {"rule": "outbound_content_safe", "arg": "message"}
+      ]
+    },
+    "send_connection_email": {
+      "tier": "external_mutating", "roles": ["founder", "admin"], "approval": "required",
+      "rate_limit": {"max_calls": 10, "window_seconds": 3600},
+      "arg_rules": [
+        {"rule": "recipient_in_tenant", "arg": "recipient_user_id"},
+        {"rule": "recipient_not_self", "arg": "recipient_user_id"},
+        {"rule": "outbound_content_safe", "arg": "message"},
+        {"rule": "outbound_content_safe", "arg": "idea_context"}
+      ]
+    }
+  },
+  "nodes": {
+    "idea_validation": ["validate_and_score_idea"],
+    "dimensional_analysis": ["score_idea_dimensions"],
+    "team_building": ["find_compatible_cofounders"],
+    "funding_analysis": ["find_funding_options"],
+    "legal_compliance": ["analyze_legal_requirements"],
+    "final_report": [],
+    "dispatch_notifications": ["send_team_notification"],
+    "rag_synthesizer": ["ecosystem_discovery_tool"],
+    "document_ingestion": ["extract_document_text"],
+    "tool_router": [
+      "validate_and_score_idea", "score_idea_dimensions", "find_compatible_cofounders",
+      "get_market_profile", "ecosystem_discovery_tool", "find_funding_options",
+      "analyze_legal_requirements", "run_unit_economics_model", "extract_document_text",
+      "send_team_notification", "send_connection_email"
+    ]
+  }
+}

@@ -1,0 +1,15 @@
+# Elevare code-execution sandbox image (guest only; no application code, no secrets).
+# Build: docker build -f sandbox/Dockerfile.sandbox -t elevare-sandbox:latest sandbox/
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONHASHSEED=0
+RUN pip install --no-cache-dir "pypdf>=4.0.0,<6" \
+    && rm -rf /root/.cache /usr/share/doc /usr/share/man
+
+COPY guest_entrypoint.py /sandbox/guest_entrypoint.py
+RUN chmod 0555 /sandbox /sandbox/guest_entrypoint.py
+
+# nobody:nogroup; containers are additionally started with --user=65534:65534
+USER 65534:65534
+WORKDIR /tmp
+ENTRYPOINT ["python", "-I", "-B", "/sandbox/guest_entrypoint.py"]

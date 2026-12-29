@@ -40,6 +40,7 @@ from api.roadmap import router as roadmap_router
 from api.auth import router as auth_router
 from api.events import router as events_router
 from api.admin import router as admin_router
+from api.policy import router as policy_router
 
 
 # ==========================================
@@ -73,6 +74,7 @@ async def lifespan(app: FastAPI):
         KnowledgeChunk,
         KnowledgeDocument,
     )
+    from models.policy_models import PolicyDecisionRecord  # noqa: F401
     from models.user_models import Skill, Tenant, User  # noqa: F401
     from services.checkpointer import get_checkpointer_manager
 
@@ -183,6 +185,7 @@ def create_application() -> FastAPI:
     app.include_router(collaboration_router, prefix="/api/v1", tags=["Collaboration"])
     app.include_router(mentor_router, prefix="/api/v1", tags=["AI Mentor"])
     app.include_router(admin_router, prefix="/api/v1", tags=["Admin - Knowledge Base"])
+    app.include_router(policy_router, prefix="/api/v1", tags=["Admin - Policy"])
     
     # Mount static files
     static_dir = Path(__file__).parent / "static"

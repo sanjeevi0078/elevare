@@ -44,7 +44,7 @@ def test_split_sizes_and_category_mix(dataset):
         assert cats["chat"] == n - n // 2 - n // 5 - round(n * 0.15)
 
 
-def test_every_split_covers_all_nine_tools_and_structured_tasks(dataset):
+def test_every_split_covers_every_registered_tool_and_structured_tasks(dataset):
     _, _, splits = dataset
     for split, rows in splits.items():
         tasks = {m["task"] for _, m in rows}
@@ -252,7 +252,7 @@ def test_canonical_idempotency_key_rule():
     forged = {**good, "arguments": {**good["arguments"], "idempotency_key": "hitl-notify-12345"}}
     with pytest.raises(ToolRouterKeyError):
         validate_tool_call(forged, run_id=run)
-    other_run = {**good, "arguments": {**good["arguments"], "idempotency_key": f"other-run:send_team_notification"}}
+    other_run = {**good, "arguments": {**good["arguments"], "idempotency_key": "other-run:send_team_notification"}}
     with pytest.raises(ToolRouterKeyError):
         validate_tool_call(other_run, run_id=run)
 

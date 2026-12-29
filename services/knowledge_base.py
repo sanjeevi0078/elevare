@@ -16,8 +16,8 @@ Tenant-scoped ingestion & retrieval engine backed by PostgreSQL:
 
 from __future__ import annotations
 
+import base64
 import hashlib
-import io
 import json
 import logging
 from datetime import datetime, timedelta, timezone
@@ -39,13 +39,6 @@ from services.hybrid_retriever import (
 )
 from services.prompt_injection import scan_for_prompt_injection
 from services.retrieval_providers import get_embedding_provider
-
-try:
-    from pypdf import PdfReader
-
-    PDF_SUPPORT = True
-except ImportError:  # pragma: no cover
-    PDF_SUPPORT = False
 
 logger = logging.getLogger(__name__)
 
@@ -154,19 +147,19 @@ class KnowledgeBaseService:
 
     # ------------------------------------------------------------------ extraction
 
-    def _extract_text_from_pdf(self, file_content: bytes) -> str:
-        if not PDF_SUPPORT:
-            raise ValueError("PDF support not available. Install pypdf.")
-        try:
-            reader = PdfReader(io.BytesIO(file_content))
-            parts = []
-            for page_num, page in enumerate(reader.pages):
-                page_text = page.extract_text()
-                if page_text:
-                    parts.append(f"[Page {page_num + 1}]\n{page_text}")
-            return "\n\n".join(parts)
-        except Exception as e:
-            raise ValueError(f"Failed to parse PDF: {e}")
+    async def _extract_text_from_pdf(self, file_content: bytes) -> str:
+        """Parse untrusted PDF bytes ONLY inside the isolated sandbox (never in the API process)."""
+        from services.sandbox import get_sandbox_runner
+
+        if not file_content.startswith(b"%PDF-"):
+            raise ValueError("Failed to parse PDF: missing %PDF- header")
+        result = await get_sandbox_runner().run_async(
+            "pdf_extract",
+            {"content_b64": base64.b64encode(file_content).decode("ascii"), "max_pages": 500, "max_chars": 1_500_000},
+        )
+        if not result.ok or result.result is None:
+            raise ValueError(f"Failed to parse PDF in sandbox ({result.error_code}): {result.error_summary or ''}".strip())
+        return str(result.result.get("text", ""))
 
     def _extract_text_from_txt(self, file_content: bytes) -> str:
         for encoding in ("utf-8", "latin-1", "cp1252"):
@@ -192,14 +185,23 @@ class KnowledgeBaseService:
         filename = file.filename or "unknown"
         try:
             file_type = self._detect_file_type(filename)
-            content = await file.read()
+            max_bytes = int(settings.UPLOAD_MAX_SIZE_MB) * 1024 * 1024
+            content = await file.read(max_bytes + 1)
+            if len(content) > max_bytes:
+                return IngestionResult(
+                    success=False, filename=filename, file_type=file_type,
+                    chunks_created=0, document_id="",
+                    message=f"File exceeds the {settings.UPLOAD_MAX_SIZE_MB} MB upload limit",
+                )
             if not content:
                 return IngestionResult(
                     success=False, filename=filename, file_type=file_type,
                     chunks_created=0, document_id="", message="File is empty",
                 )
             raw_text = (
-                self._extract_text_from_pdf(content) if file_type == "pdf" else self._extract_text_from_txt(content)
+                await self._extract_text_from_pdf(content)
+                if file_type == "pdf"
+                else self._extract_text_from_txt(content)
             )
             return self._persist(
                 raw_text, source_name=filename, file_type=file_type, tenant_id=tenant_id, ttl_seconds=ttl_seconds

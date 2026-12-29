@@ -19,8 +19,8 @@ RUN apt-get update && apt-get install -y \
 COPY requirements.txt .
 RUN pip install --no-cache-dir --user -r requirements.txt
 
-# Stage 2: Production
-FROM python:3.11-slim
+# Stage 2: Runtime
+FROM python:3.11-slim AS runtime
 
 WORKDIR /app
 
@@ -55,3 +55,12 @@ ENV PYTHONDONTWRITEBYTECODE=1
 
 # Run the application
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+
+# Stage 3 (DEV-ONLY, opt-in via `target: dev-sandbox`): runtime + docker CLI so a local worker
+# can launch sandbox sibling containers. Never the default target; production images have no
+# docker client and no socket.
+FROM runtime AS dev-sandbox
+COPY --from=docker:27-cli /usr/local/bin/docker /usr/local/bin/docker
+
+# Final stage = default build target = production runtime (no docker CLI).
+FROM runtime AS production

@@ -24,6 +24,7 @@ from models.memory_models import (  # noqa: F401
     KnowledgeChunk,
     KnowledgeDocument,
 )
+from models.policy_models import PolicyDecisionRecord  # noqa: F401
 from models.user_models import Skill, Tenant, User  # noqa: F401
 
 config = context.config

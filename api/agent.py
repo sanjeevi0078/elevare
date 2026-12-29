@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from typing import Any, AsyncGenerator, Dict, List, Literal, Optional
 
 import redis
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, UploadFile, status
 from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
@@ -572,6 +572,32 @@ async def delete_episodic_memory(
     if not deleted:
         raise NotFoundError(message="Memory not found", resource_type="memory", resource_id=memory_id)
     return {"success": True, "memory_id": memory_id, "purged": True}
+
+
+@router.post("/artifacts/pdf", status_code=status.HTTP_201_CREATED)
+async def upload_pdf_artifact(
+    file: UploadFile = File(...),
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_sync_db),
+):
+    """Store an uploaded PDF as a tenant-scoped artifact for `extract_document_text`.
+
+    The bytes are never parsed in the API process; extraction runs only in the sandbox.
+    """
+    from config import settings as app_settings
+    from services.artifact_store import ArtifactStore
+
+    max_bytes = int(app_settings.UPLOAD_MAX_SIZE_MB) * 1024 * 1024
+    data = await file.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise HTTPException(status_code=413, detail=f"PDF exceeds the {app_settings.UPLOAD_MAX_SIZE_MB} MB limit")
+    try:
+        ref = ArtifactStore().put_pdf(
+            db, tenant_id=principal.tenant_id, data=data, filename=file.filename or "upload.pdf"
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return {"artifact_id": ref.artifact_id, "size_bytes": ref.size_bytes, "deduplicated": ref.deduplicated}
 
 
 @router.get("/artifacts/{artifact_id}")

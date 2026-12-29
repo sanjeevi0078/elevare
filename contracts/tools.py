@@ -371,6 +371,76 @@ class SendConnectionEmailOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class UnitEconomicsInput(BaseModel):
+    """Startup unit-economics model; computed inside the isolated sandbox (Sprint 5)."""
+
+    arpu_monthly: float = Field(..., gt=0.0, le=1_000_000.0, description="Average revenue per customer per month (USD).")
+    gross_margin_pct: float = Field(..., ge=0.0, le=100.0)
+    monthly_churn_pct: float = Field(..., gt=0.0, le=100.0, description="Monthly logo churn in percent, e.g. 3 for 3%.")
+    cac: float = Field(default=0.0, ge=0.0, le=10_000_000.0, description="Blended customer acquisition cost (USD).")
+    cash_on_hand: float = Field(default=0.0, ge=0.0, le=10_000_000_000.0)
+    monthly_net_burn: float = Field(default=0.0, ge=0.0, le=1_000_000_000.0)
+    total_addressable_customers: Optional[int] = Field(default=None, ge=1, le=10_000_000_000)
+    serviceable_pct: float = Field(default=100.0, gt=0.0, le=100.0)
+    obtainable_pct: float = Field(default=1.0, gt=0.0, le=100.0)
+    custom_metrics: Dict[str, str] = Field(
+        default_factory=dict,
+        max_length=5,
+        description="Optional named arithmetic formulas over computed metrics, e.g. {'burn_multiple': 'monthly_net_burn / (arpu_monthly * 100)'}.",
+    )
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("custom_metrics")
+    @classmethod
+    def _bounded_formulas(cls, v: Dict[str, str]) -> Dict[str, str]:
+        for name, expr in v.items():
+            if not re.fullmatch(r"[a-z][a-z0-9_]{0,39}", name):
+                raise ValueError("custom metric names must be snake_case identifiers (<=40 chars)")
+            if not (1 <= len(expr) <= 200):
+                raise ValueError("custom metric formulas must be 1-200 characters")
+        return v
+
+
+class UnitEconomicsOutput(BaseModel):
+    customer_lifetime_months: float
+    monthly_contribution_per_customer: float
+    ltv: float
+    ltv_to_cac: Optional[float] = None
+    cac_payback_months: Optional[float] = None
+    runway_months: Optional[float] = None
+    tam_annual_revenue: Optional[float] = None
+    sam_annual_revenue: Optional[float] = None
+    som_annual_revenue: Optional[float] = None
+    custom_metrics: Dict[str, float] = Field(default_factory=dict)
+    health_flags: List[str] = Field(default_factory=list)
+    sandbox_backend: str
+    model_config = ConfigDict(extra="forbid")
+
+
+class ExtractDocumentTextInput(BaseModel):
+    """Extract text from a tenant-owned uploaded PDF artifact inside the isolated sandbox."""
+
+    artifact_id: str = Field(
+        ...,
+        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+        description="UUID of an uploaded PDF artifact in the caller's workspace.",
+    )
+    max_pages: int = Field(default=50, ge=1, le=200)
+    model_config = ConfigDict(extra="forbid")
+
+
+class ExtractDocumentTextOutput(BaseModel):
+    artifact_id: str
+    page_count: int
+    pages_extracted: int
+    char_count: int
+    text_preview: str = Field(..., max_length=2000)
+    text_artifact_id: Optional[str] = Field(default=None, description="Artifact holding the full text when it exceeds the inline budget.")
+    truncated: bool
+    sandbox_backend: str
+    model_config = ConfigDict(extra="forbid")
+
+
 # =============================================================================
 # STRUCTURED LLM OUTPUT CONTRACTS (Constrained Decoding for Sprint 2+)
 # =============================================================================
@@ -715,6 +785,41 @@ _SPECS: List[ToolSpec] = [
             use_when="The founder has explicitly reviewed and approved an outreach draft to contact a specific cofounder match.",
             do_not_use_when="Autonomous background runs without explicit human sign-off, or when only drafting an outreach preview.",
             timeout_seconds=15.0,
+        ),
+    ),
+]
+
+_SPECS += [
+    ToolSpec(
+        name="run_unit_economics_model",
+        description="Computes LTV, LTV:CAC, CAC payback, runway, TAM/SAM/SOM and health flags inside the isolated code-execution sandbox.",
+        input_model=UnitEconomicsInput,
+        output_model=UnitEconomicsOutput,
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            idempotent_hint=True,
+            open_world_hint=False,
+            risk_tier=ToolRiskTier.READ_ONLY,
+            requires_hitl=False,
+            use_when="The founder gives pricing, margin, churn, CAC, cash, or burn numbers and wants LTV, payback, runway, or market sizing math.",
+            do_not_use_when="No numeric inputs are known yet, or the question is qualitative strategy advice.",
+            timeout_seconds=15.0,
+        ),
+    ),
+    ToolSpec(
+        name="extract_document_text",
+        description="Extracts text from an uploaded PDF artifact in the caller's workspace using the isolated, network-less sandbox.",
+        input_model=ExtractDocumentTextInput,
+        output_model=ExtractDocumentTextOutput,
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            idempotent_hint=True,
+            open_world_hint=False,
+            risk_tier=ToolRiskTier.READ_ONLY,
+            requires_hitl=False,
+            use_when="The founder references an uploaded PDF by its artifact id (a UUID) and needs its text read or summarized.",
+            do_not_use_when="No artifact id is given, the file belongs to another workspace, or the answer should come from the knowledge base.",
+            timeout_seconds=30.0,
         ),
     ),
 ]

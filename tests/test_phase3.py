@@ -35,7 +35,7 @@ def test_knowledge_base_creation():
 def test_all_tools_registered():
     from services.agent_tools import ALL_TOOLS
 
-    assert len(ALL_TOOLS) == 7
+    assert len(ALL_TOOLS) == 9  # 7 core + 2 Sprint 5 sandboxed tools
     tool_names = [t.name for t in ALL_TOOLS]
     for expected in [
         "validate_and_score_idea",
@@ -45,6 +45,8 @@ def test_all_tools_registered():
         "find_funding_options",
         "analyze_legal_requirements",
         "send_team_notification",
+        "run_unit_economics_model",
+        "extract_document_text",
     ]:
         assert expected in tool_names
 

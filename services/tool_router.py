@@ -29,26 +29,48 @@ class ToolRouterKeyError(ValueError):
     """Raised when a Tier-2 call's idempotency_key violates the `<run_id>:<tool_name>` rule."""
 
 
+_TYPE_ABBREV = {"string": "str", "integer": "int", "number": "num", "boolean": "bool", "array": "list", "object": "obj"}
+
+
+def _fmt_num(value: Any) -> str:
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, int) and abs(value) >= 100_000:
+        return f"{value:.0e}".replace("e+0", "e").replace("e+", "e")
+    return str(value)
+
+
 def _describe_arg(name: str, prop: Dict[str, Any], required: bool) -> str:
+    """Compact constraint rendering, e.g. `top_k: int 1..20 =5` or `stage*: one of a|b`.
+
+    `*` marks required args; `=X` is the default; bounds are inclusive unless written `>X`.
+    """
     kind = prop.get("type")
     if "anyOf" in prop:
-        kind = "|".join(p.get("type", "?") for p in prop["anyOf"] if p.get("type") != "null") + "|null"
-    bits = [f"{name}: {kind or 'any'}"]
-    if "enum" in prop:
-        bits.append("one of " + "/".join(map(str, prop["enum"])))
-    for key, label in (
-        ("minLength", "min len"),
-        ("maxLength", "max len"),
-        ("minimum", ">="),
-        ("exclusiveMinimum", ">"),
-        ("maximum", "<="),
-        ("minItems", "min items"),
-        ("maxItems", "max items"),
-    ):
-        if key in prop:
-            bits.append(f"{label} {prop[key]}")
-    bits.append("required" if required else f"default {json.dumps(prop.get('default'))}")
-    return ", ".join(bits)
+        kind = "|".join(_TYPE_ABBREV.get(p.get("type"), "?") for p in prop["anyOf"] if p.get("type") != "null") + "|null"
+    else:
+        kind = _TYPE_ABBREV.get(kind, kind or "any")
+    src = prop
+    if "anyOf" in prop:  # constraints live inside the non-null branch for Optional[...]
+        src = next((p for p in prop["anyOf"] if p.get("type") != "null"), prop)
+    parts = [f"{name}{'*' if required else ''}:"]
+    if "enum" in src:
+        parts.append("one of " + "|".join(map(str, src["enum"])))
+    elif "pattern" in src:
+        parts.append("uuid" if src["pattern"].startswith("^[0-9a-f]{8}-") else f"str /{src['pattern']}/")
+    else:
+        parts.append(kind)
+    lo = src.get("minimum", src.get("minLength", src.get("minItems")))
+    hi = src.get("maximum", src.get("maxLength", src.get("maxItems")))
+    if "exclusiveMinimum" in src:
+        parts.append(f">{_fmt_num(src['exclusiveMinimum'])}" + (f"..{_fmt_num(hi)}" if hi is not None else ""))
+    elif lo is not None or hi is not None:
+        unit = "len " if "minLength" in src or "maxLength" in src else ("items " if "minItems" in src or "maxItems" in src else "")
+        parts.append(f"{unit}{_fmt_num(lo) if lo is not None else ''}..{_fmt_num(hi) if hi is not None else ''}")
+    if not required:
+        default = prop["default"] if "default" in prop else ({} if kind == "obj" else [] if kind == "list" else None)
+        parts.append(f"={json.dumps(default)}")
+    return " ".join(parts)
 
 
 def build_tool_router_system_prompt() -> str:
@@ -67,6 +89,8 @@ def build_tool_router_system_prompt() -> str:
         lines.append(f"  Not when: {spec.annotations.do_not_use_when}")
         lines.append(f"  Args: {args}")
     lines += [
+        "",
+        "Arg notation: * = required, a..b = inclusive range (len = string length), >a = exclusive minimum, =x = default.",
         "",
         "RULES:",
         '1. Respond with {"tool_name": "<name>", "arguments": {...}} only.',

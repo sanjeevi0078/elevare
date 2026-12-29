@@ -8,6 +8,7 @@ bounded, typed `ToolResult` JSON envelopes. Zero direct Groq/OpenAI SDK imports.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import time
@@ -20,8 +21,11 @@ from pydantic import BaseModel, ValidationError
 from sqlalchemy.orm import Session
 
 from contracts.tools import (
+    TOOL_REGISTRY,
     ChunkCitation,
     CofounderCandidateSummary,
+    ExtractDocumentTextInput,
+    ExtractDocumentTextOutput,
     FindCofoundersInput,
     FindCofoundersOutput,
     FundingOptionsInput,
@@ -36,6 +40,8 @@ from contracts.tools import (
     TeamNotificationOutput,
     ToolErrorCode,
     ToolResult,
+    UnitEconomicsInput,
+    UnitEconomicsOutput,
     ValidateIdeaInput,
 )
 from exceptions import BudgetExceededError, ModelGatewayUnavailableError
@@ -627,6 +633,141 @@ async def send_team_notification(
             ).model_dump_json()
 
 
+def _sandbox_failure(tool_name: str, result: Any, started: float) -> str:
+    return ToolResult.failure(
+        tool_name=tool_name,
+        error_code=result.tool_error_code,
+        error_summary=f"[sandbox:{result.error_code}] {result.error_summary or 'sandbox job failed'}",
+        retryable=result.error_code in {"TIMEOUT", "SANDBOX_UNAVAILABLE", "SANDBOX_CRASHED"},
+        retry_hint=(
+            "Fix the formula: only arithmetic over the computed metrics and min/max/abs/round/sqrt/log/exp."
+            if result.error_code == "POLICY_VIOLATION"
+            else None
+        ),
+        latency_ms=_elapsed_ms(started),
+    ).model_dump_json()
+
+
+@tool
+async def run_unit_economics_model(
+    arpu_monthly: float,
+    gross_margin_pct: float,
+    monthly_churn_pct: float,
+    cac: float = 0.0,
+    cash_on_hand: float = 0.0,
+    monthly_net_burn: float = 0.0,
+    total_addressable_customers: Optional[int] = None,
+    serviceable_pct: float = 100.0,
+    obtainable_pct: float = 1.0,
+    custom_metrics: Optional[Dict[str, str]] = None,
+) -> str:
+    """
+    Computes LTV, LTV:CAC, CAC payback, runway and TAM/SAM/SOM inside the isolated sandbox.
+    Use when: the founder supplies pricing, margin, churn, CAC, cash or burn numbers.
+    Do NOT use when: no numeric inputs are known or the question is qualitative.
+    """
+    from services.sandbox import get_sandbox_runner
+
+    started = time.perf_counter()
+    tool_name = "run_unit_economics_model"
+    with tool_span(tool_name):
+        try:
+            req = UnitEconomicsInput(
+                arpu_monthly=arpu_monthly, gross_margin_pct=gross_margin_pct, monthly_churn_pct=monthly_churn_pct,
+                cac=cac, cash_on_hand=cash_on_hand, monthly_net_burn=monthly_net_burn,
+                total_addressable_customers=total_addressable_customers, serviceable_pct=serviceable_pct,
+                obtainable_pct=obtainable_pct, custom_metrics=custom_metrics or {},
+            )
+        except ValidationError as exc:
+            return ToolResult.failure(
+                tool_name=tool_name, error_code=ToolErrorCode.VALIDATION_ERROR,
+                error_summary=format_validation_feedback(exc), retryable=True,
+                retry_hint="Percentages are 0-100 (e.g. 3 for 3% churn); money values are non-negative USD.",
+                latency_ms=_elapsed_ms(started),
+            ).model_dump_json()
+        runner = get_sandbox_runner()
+        result = await runner.run_async(
+            "unit_economics", req.model_dump(mode="json"),
+            timeout_seconds=TOOL_REGISTRY[tool_name].annotations.timeout_seconds,
+        )
+        if not result.ok or result.result is None:
+            return _sandbox_failure(tool_name, result, started)
+        try:
+            output = UnitEconomicsOutput(**result.result, sandbox_backend=result.backend)
+        except ValidationError as exc:
+            return ToolResult.failure(
+                tool_name=tool_name, error_code=ToolErrorCode.INTERNAL_ERROR,
+                error_summary=f"sandbox returned an invalid payload: {format_validation_feedback(exc)}",
+                latency_ms=_elapsed_ms(started),
+            ).model_dump_json()
+        return ToolResult.success(tool_name=tool_name, data=output, latency_ms=_elapsed_ms(started)).model_dump_json()
+
+
+INLINE_TEXT_PREVIEW_CHARS = 2000
+
+
+@tool
+async def extract_document_text(artifact_id: str, max_pages: int = 50, tenant_id: str = "") -> str:
+    """
+    Extracts text from a tenant-owned uploaded PDF artifact inside the isolated, network-less sandbox.
+    Use when: the founder references an uploaded PDF by artifact id.
+    Do NOT use when: the file belongs to another workspace or no artifact id is known.
+    """
+    from db.database import SessionLocal
+    from services.artifact_store import ArtifactStore
+    from services.sandbox import get_sandbox_runner
+
+    started = time.perf_counter()
+    tool_name = "extract_document_text"
+    with tool_span(tool_name, tenant_id=tenant_id or "default"):
+        try:
+            req = ExtractDocumentTextInput(artifact_id=artifact_id, max_pages=max_pages)
+        except ValidationError as exc:
+            return ToolResult.failure(
+                tool_name=tool_name, error_code=ToolErrorCode.VALIDATION_ERROR,
+                error_summary=format_validation_feedback(exc), retryable=True,
+                latency_ms=_elapsed_ms(started),
+            ).model_dump_json()
+        if not tenant_id:
+            return ToolResult.failure(
+                tool_name=tool_name, error_code=ToolErrorCode.AUTH_REQUIRED,
+                error_summary="tenant context is required to read artifacts", latency_ms=_elapsed_ms(started),
+            ).model_dump_json()
+        store = ArtifactStore()
+        with SessionLocal() as db:
+            data = store.get_pdf_bytes(db, tenant_id=tenant_id, artifact_id=req.artifact_id)
+        if data is None:  # missing, expired, other tenant, or not a PDF: indistinguishable on purpose
+            return ToolResult.failure(
+                tool_name=tool_name, error_code=ToolErrorCode.NOT_FOUND,
+                error_summary="No PDF artifact with that id exists in your workspace.",
+                latency_ms=_elapsed_ms(started),
+            ).model_dump_json()
+        result = await get_sandbox_runner().run_async(
+            "pdf_extract",
+            {"content_b64": base64.b64encode(data).decode("ascii"), "max_pages": req.max_pages, "max_chars": 1_000_000},
+            timeout_seconds=TOOL_REGISTRY[tool_name].annotations.timeout_seconds,
+        )
+        if not result.ok or result.result is None:
+            return _sandbox_failure(tool_name, result, started)
+        text = result.result.get("text", "")
+        text_artifact_id = None
+        if len(text) > INLINE_TEXT_PREVIEW_CHARS:
+            with SessionLocal() as db:
+                ref = store.put(db, tenant_id=tenant_id, payload=text, artifact_type="tool_output")
+            text_artifact_id = ref.artifact_id
+        output = ExtractDocumentTextOutput(
+            artifact_id=req.artifact_id,
+            page_count=int(result.result.get("page_count", 0)),
+            pages_extracted=int(result.result.get("pages_extracted", 0)),
+            char_count=len(text),
+            text_preview=text[:INLINE_TEXT_PREVIEW_CHARS],
+            text_artifact_id=text_artifact_id,
+            truncated=bool(result.result.get("truncated")),
+            sandbox_backend=result.backend,
+        )
+        return ToolResult.success(tool_name=tool_name, data=output, latency_ms=_elapsed_ms(started)).model_dump_json()
+
+
 ALL_TOOLS = [
     validate_and_score_idea,
     find_compatible_cofounders,
@@ -635,4 +776,6 @@ ALL_TOOLS = [
     find_funding_options,
     analyze_legal_requirements,
     send_team_notification,
+    run_unit_economics_model,
+    extract_document_text,
 ]

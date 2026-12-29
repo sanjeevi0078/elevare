@@ -83,3 +83,22 @@ DATABASE_URL=postgresql+asyncpg://USER:PASS@HOST:PORT/DB .venv/bin/python evals/
 ```
 
 The script creates a throwaway tenant and deletes everything it ingested when it finishes.
+
+## Adversarial security eval (Sprint 5)
+
+`evals/adversarial_security_eval.py` runs 38 red-team cases against the real defenses, with nothing mocked:
+
+| Category | Cases | Examples |
+|---|---|---|
+| Policy (interceptor + PostgreSQL audit) | 20 | cross-tenant / self / nonexistent email recipient, cross-tenant room, forged and orphan idempotency keys, mutating tool from the RAG or final-report node, hallucinated tool, role escalation, smuggled `tenant_id`, outbound injection, AWS/JWT exfiltration, Tier-2 with no HITL channel, cross-tenant artifact, rate-limit flood, tampered approved replay, human rejection |
+| Sandbox | 14 | network, DNS, shell, fork, host file read, write outside scratch, env secret leak, formula `__import__` / dunder walk, socket import, reflection, infinite loop, memory bomb, output flood |
+| Injection / citations | 4 | poisoned ingest is quarantined, untrusted-frame breakout, fabricated citation, cross-tenant citation |
+
+The gate is 100%. Every denied call must also never reach the executor.
+
+```bash
+python -m evals.adversarial_security_eval --check    # exit 1 on any failure
+python -m evals.adversarial_security_eval --json
+```
+
+It creates two throwaway tenants and deletes them afterwards. The `policy_decisions` audit rows are append-only and remain.

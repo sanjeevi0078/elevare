@@ -128,7 +128,7 @@ def test_agent_tools_include_team_notification():
 
     tool_names = [t.name for t in ALL_TOOLS]
     assert "send_team_notification" in tool_names
-    assert len(ALL_TOOLS) == 7
+    assert len(ALL_TOOLS) == 9
 
 
 def test_collaboration_manager_singleton():

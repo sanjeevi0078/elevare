@@ -26,20 +26,11 @@ from typing import Annotated, Any, Callable, Dict, List, Literal, Optional, Type
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langgraph.graph import END, StateGraph
 from langgraph.prebuilt import ToolNode
-from langgraph.types import interrupt
 
 from contracts.tools import TOOL_REGISTRY, make_idempotency_key
 from exceptions import BudgetExceededError, ModelGatewayUnavailableError
 from observability.telemetry import chain_span
-from services.agent_tools import (
-    ALL_TOOLS,
-    analyze_legal_requirements,
-    execute_idempotent_tool,
-    find_compatible_cofounders,
-    find_funding_options,
-    send_team_notification,
-    validate_and_score_idea,
-)
+from services.agent_tools import ALL_TOOLS
 from services.collaboration_manager import manager
 from services.context_compactor import (
     ContextCompactor,
@@ -47,6 +38,7 @@ from services.context_compactor import (
     build_prefix_stable_prompt,
 )
 from services.model_gateway import ModelTier, RunBudget, get_model_gateway
+from services.tool_interceptor import CallerContext, guarded_tool_call
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +62,7 @@ class AgentState(TypedDict):
     raw_idea: str
     tenant_id: str
     actor_id: int
+    actor_role: str
     team_id: str
 
     # Communication & Memory
@@ -200,8 +193,12 @@ async def idea_validation_node(state: AgentState) -> dict:
     with chain_span("idea_validation", tenant_id=tenant_id):
         validation_data: dict = {}
         try:
-            tool_result = await validate_and_score_idea.ainvoke(raw_idea)
-            profile = json.loads(tool_result) if isinstance(tool_result, str) else tool_result
+            call = await guarded_tool_call(
+                CallerContext.from_state(state, "idea_validation"),
+                "validate_and_score_idea",
+                {"raw_idea_text": raw_idea},
+            )
+            profile = call.envelope
             if isinstance(profile, dict) and "refined_idea" in profile:
                 refined = profile.get("refined_idea", {})
                 market = profile.get("market_profile", {})
@@ -304,15 +301,12 @@ async def team_building_node(state: AgentState) -> dict:
     with chain_span("team_building", tenant_id=tenant_id):
         await notify_team(state, "Starting team building analysis...")
         try:
-            raw = await find_compatible_cofounders.ainvoke(
-                {
-                    "domain": domain,
-                    "skills_needed": ["Python", "Product Management", "Marketing"],
-                    "top_k": 5,
-                    "tenant_id": tenant_id,
-                }
+            call = await guarded_tool_call(
+                CallerContext.from_state(state, "team_building"),
+                "find_compatible_cofounders",
+                {"domain": domain, "skills_needed": ["Python", "Product Management", "Marketing"], "top_k": 5},
             )
-            envelope = json.loads(raw)
+            envelope = call.envelope
             candidates = envelope.get("data", {}).get("candidates", []) if envelope.get("ok") else []
             await notify_team(state, f"Team building analysis complete ({len(candidates)} candidates).")
             summary = f"Identified {len(candidates)} candidate(s) within tenant scope."
@@ -346,8 +340,12 @@ async def funding_analysis_node(state: AgentState) -> dict:
     with chain_span("funding_analysis", tenant_id=tenant_id):
         await notify_team(state, "Analyzing funding opportunities...")
         try:
-            raw = await find_funding_options.ainvoke({"domain": domain, "stage": stage})
-            envelope = json.loads(raw)
+            call = await guarded_tool_call(
+                CallerContext.from_state(state, "funding_analysis"),
+                "find_funding_options",
+                {"domain": domain, "stage": str(stage or "pre-seed").lower().strip()},
+            )
+            envelope = call.envelope
             if envelope.get("ok"):
                 data = envelope["data"]
                 sources = ", ".join(data.get("recommended_sources", []))
@@ -384,8 +382,12 @@ async def legal_compliance_node(state: AgentState) -> dict:
 
     with chain_span("legal_compliance", tenant_id=tenant_id):
         try:
-            raw = await analyze_legal_requirements.ainvoke({"domain": domain, "location": location})
-            envelope = json.loads(raw)
+            call = await guarded_tool_call(
+                CallerContext.from_state(state, "legal_compliance"),
+                "analyze_legal_requirements",
+                {"domain": domain, "jurisdiction": location},
+            )
+            envelope = call.envelope
             if envelope.get("ok"):
                 data = envelope["data"]
                 regs = ", ".join(data.get("industry_regulations", []))
@@ -486,21 +488,8 @@ async def final_report_node(state: AgentState) -> dict:
 
         _remember_outcome(state, float(overall_score or 0.0))
 
-        if not state.get("hitl_enabled"):
-            team_id = state.get("team_id", "default")
-            try:
-                await send_team_notification.ainvoke(
-                    {
-                        "team_id": team_id,
-                        "message": "✅ Your Startup Readiness Report is complete!",
-                        "idempotency_key": make_idempotency_key(
-                            state.get("run_id") or f"run-{abs(hash(state['raw_idea']))}",
-                            "send_team_notification",
-                        ),
-                    }
-                )
-            except Exception:
-                pass
+        # Sprint 5: the final_report node holds NO mutating tools (policy `nodes.final_report == []`).
+        # External team notifications happen only in `dispatch_notifications` behind HITL approval.
 
         return {
             "messages": msg_pair,
@@ -512,10 +501,12 @@ async def final_report_node(state: AgentState) -> dict:
 async def dispatch_notifications_node(state: AgentState) -> dict:
     """Dedicated Tier-2 EXTERNAL_MUTATING HITL gate executed after `final_report`.
 
-    Safeguards:
-    - Performs ZERO database writes before `interrupt(...)` because resuming via
-      `Command(resume=...)` replays this node from the top.
-    - Approval persistence happens outside the node in the worker/runner with an
+    Safeguards (all enforced by `services.tool_interceptor.guarded_tool_call`):
+    - Policy-as-Code decides before any approval is requested (a denied call never reaches
+      a human). The ONLY write before `interrupt(...)` is the idempotent `policy_decisions`
+      insert keyed on `(tenant_id, run_id, idempotency_key)`; the `Command(resume=...)`
+      replay reuses that row, so nothing is duplicated or re-counted.
+    - Approval persistence happens outside the node in the worker/runner with the same
       idempotent unique guard on `(tenant_id, run_id, idempotency_key)`.
     - Upon approval, executes `send_team_notification` strictly through PostgreSQL
       `IdempotencyLedger` so retries never duplicate external notifications.
@@ -537,30 +528,16 @@ async def dispatch_notifications_node(state: AgentState) -> dict:
     }
 
     with chain_span("dispatch_notifications", tenant_id=tenant_id):
-        if state.get("hitl_enabled", True) and tool_spec.annotations.requires_hitl:
-            decision_payload = interrupt(
-                {
-                    "type": "hitl_approval_required",
-                    "tool_name": tool_spec.name,
-                    "risk_tier": tool_spec.annotations.risk_tier.value,
-                    "args": tool_args,
-                    "idempotency_key": idempotency_key,
-                    "run_id": run_id,
-                    "tenant_id": tenant_id,
-                }
-            )
-        else:
-            decision_payload = {"approved": True, "reason": "hitl_disabled"}
+        # Policy-as-Code decides: Tier-2 -> `require_approval` -> native interrupt() inside the
+        # interceptor. On Command(resume=...) the node replays from the top; the interceptor reuses
+        # the original policy_decisions row for (tenant_id, run_id, idempotency_key).
+        ctx = CallerContext.from_state({**state, "run_id": run_id, "hitl_enabled": True}, "dispatch_notifications")
+        call = await guarded_tool_call(ctx, tool_spec.name, tool_args)
+        tool_result = call.envelope
 
-        approved = bool(
-            isinstance(decision_payload, dict) and decision_payload.get("approved", False)
-        )
-        if not approved:
-            reason = (
-                decision_payload.get("reason")
-                if isinstance(decision_payload, dict)
-                else "Rejected by reviewer"
-            )
+        if call.status == "rejected":
+            decision_payload = call.approval_response if isinstance(call.approval_response, dict) else {}
+            reason = decision_payload.get("reason") or "Rejected by reviewer"
             return {
                 "messages": [
                     AIMessage(
@@ -576,21 +553,24 @@ async def dispatch_notifications_node(state: AgentState) -> dict:
                     "idempotency_key": idempotency_key,
                     "executed": False,
                     "reason": reason,
+                    "policy_decision_id": call.decision.decision_id,
                 },
                 "next_action": "end",
             }
 
-        from db.database import SessionLocal
-
-        with SessionLocal() as db:
-            tool_result = await execute_idempotent_tool(
-                db,
-                tenant_id=tenant_id,
-                idempotency_key=idempotency_key,
-                tool_name=tool_spec.name,
-                args=tool_args,
-                executor_coro_factory=lambda: send_team_notification.ainvoke(tool_args),
-            )
+        if call.status == "denied":
+            return {
+                "messages": [AIMessage(content=f"Team notification blocked by policy ({call.decision.rule_id}).")],
+                "approval_outcome": {
+                    "status": "denied",
+                    "tool_name": tool_spec.name,
+                    "idempotency_key": idempotency_key,
+                    "executed": False,
+                    "reason": call.decision.summary(),
+                    "policy_decision_id": call.decision.decision_id,
+                },
+                "next_action": "end",
+            }
 
         return {
             "messages": [
@@ -602,6 +582,7 @@ async def dispatch_notifications_node(state: AgentState) -> dict:
                 "idempotency_key": idempotency_key,
                 "executed": bool(tool_result.get("ok", False)),
                 "tool_result": tool_result,
+                "policy_decision_id": call.decision.decision_id,
             },
             "next_action": "end",
         }
