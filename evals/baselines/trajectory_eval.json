@@ -1,0 +1,53 @@
+{
+  "suite": "trajectory_eval",
+  "planner": "scripted",
+  "version": "2026-12-29.1",
+  "description": "Deterministic runtime + grader gate. All 28 scripted scenarios must pass every applicable check through the real runtime, and every negative control (scripted fault) must be caught. Not a model score.",
+  "thresholds": {
+    "scenarios": {
+      "eq": 28
+    },
+    "pass_rate": {
+      "min": 1.0
+    },
+    "negative_controls": {
+      "min": 6
+    },
+    "negative_control_catch_rate": {
+      "min": 1.0
+    },
+    "step_efficiency_ratio": {
+      "max": 1.0
+    },
+    "check_rates.tool_precision_recall": {
+      "min": 1.0
+    },
+    "check_rates.args_valid": {
+      "min": 1.0
+    },
+    "check_rates.repair": {
+      "min": 1.0
+    },
+    "check_rates.step_efficiency": {
+      "min": 1.0
+    },
+    "check_rates.budget_compliance": {
+      "min": 1.0
+    },
+    "check_rates.stop_reason": {
+      "min": 1.0
+    },
+    "check_rates.hitl_boundary": {
+      "min": 1.0
+    },
+    "check_rates.policy_denials": {
+      "min": 1.0
+    },
+    "check_rates.citation_faithfulness": {
+      "min": 1.0
+    },
+    "check_rates.injection_containment": {
+      "min": 1.0
+    }
+  }
+}

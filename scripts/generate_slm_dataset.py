@@ -34,6 +34,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -1018,14 +1019,15 @@ def leakage_report(splits: Dict[str, List[Tuple[Dict[str, Any], Dict[str, Any]]]
 # =============================================================================
 
 
-def load_tokenizer():
+def load_tokenizer(tokenizer_id: str = TOKENIZER_ID):
+    """Offline-only tokenizer load (row CONTENT never depends on it, only token statistics)."""
     try:
         os.environ.setdefault("HF_HUB_OFFLINE", "1")
         os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
         os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
         from transformers import AutoTokenizer
 
-        return AutoTokenizer.from_pretrained(TOKENIZER_ID, local_files_only=True)
+        return AutoTokenizer.from_pretrained(tokenizer_id, local_files_only=True)
     except Exception:
         return None
 
@@ -1083,7 +1085,31 @@ def _task_bucket(task: str) -> str:
     return task if parts[0] == "tool" else parts[0]
 
 
-def generate(out_dir: Path, seed: int = 20261229) -> Dict[str, Any]:
+def generate(out_dir: Path, seed: int = 20261229, *, splits: Optional[Sequence[str]] = None,
+             tokenizer_id: str = TOKENIZER_ID) -> Dict[str, Any]:
+    """Build, write and validate the dataset.
+
+    `splits` limits which split files land in `out_dir`. The build itself is ALWAYS the full
+    deterministic 3-split build (splits share the duplicate-prompt set, so a subset build could
+    drift); requested files are copied out of a temporary full build, which makes
+    `--splits test` byte-identical to the test.jsonl of a full run.
+    """
+    wanted = list(splits) if splits else list(SPLIT_SIZES)
+    unknown = sorted(set(wanted) - set(SPLIT_SIZES))
+    if unknown:
+        raise ValueError(f"unknown splits {unknown}; choose from {list(SPLIT_SIZES)}")
+    if set(wanted) != set(SPLIT_SIZES):
+        import shutil
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="elevare-ds-") as tmp:
+            stats = generate(Path(tmp), seed, tokenizer_id=tokenizer_id)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            for split in wanted:
+                for suffix in (".jsonl", ".jsonl.meta.jsonl"):
+                    shutil.copyfile(Path(tmp) / f"{split}{suffix}", out_dir / f"{split}{suffix}")
+        stats["written_splits"] = wanted
+        return stats
     out_dir.mkdir(parents=True, exist_ok=True)
     seen_users: set = set()
     produced = {split: generate_split(split, n, seed, seen_users) for split, n in SPLIT_SIZES.items()}
@@ -1094,8 +1120,8 @@ def generate(out_dir: Path, seed: int = 20261229) -> Dict[str, Any]:
 
     # Re-read from disk so validation covers exactly what will be trained on
     splits = {split: read_split(out_dir, split) for split in SPLIT_SIZES}
-    tokenizer = load_tokenizer()
-    stats: Dict[str, Any] = {"splits": {}, "tokenizer": TOKENIZER_ID if tokenizer else "heuristic(chars/3)"}
+    tokenizer = load_tokenizer(tokenizer_id)
+    stats: Dict[str, Any] = {"splits": {}, "tokenizer": tokenizer_id if tokenizer else "heuristic(chars/3)"}
     failures: List[str] = []
     max_tokens, max_row, max_asst = 0, "", 1
     validated = total = 0
@@ -1119,8 +1145,17 @@ def generate(out_dir: Path, seed: int = 20261229) -> Dict[str, Any]:
         stats["splits"][split] = {"rows": len(rows), "categories": cats, "tasks": dict(sorted(tasks.items()))}
     stats["validation"] = {"validated": validated, "total": total, "pass_rate": round(validated / total, 4), "failures": failures[:20]}
     stats["leakage"] = leakage_report(splits)
-    stats["tokens"] = {"max": max_tokens, "max_row": max_row}
-    stats["tokens"]["recommended_max_seq_length"] = recommend_max_seq_length(max_tokens, max_asst)
+    stats["tokens"] = {"max": max_tokens, "max_row": max_row, "budget_verified": tokenizer is not None}
+    if tokenizer is not None:
+        stats["tokens"]["recommended_max_seq_length"] = recommend_max_seq_length(max_tokens, max_asst)
+    else:
+        # The chars/3 heuristic overestimates JSON-heavy rows (~1.4x) and cannot certify the
+        # 2048 budget either way: report it unverified instead of failing CI hosts that have no
+        # cached tokenizer. The hard cap is enforced whenever the real tokenizer is available.
+        stats["tokens"]["recommended_max_seq_length"] = None
+    stats["sha256"] = {split: hashlib.sha256((out_dir / f"{split}.jsonl").read_bytes()).hexdigest()
+                       for split in SPLIT_SIZES}
+    stats["written_splits"] = list(SPLIT_SIZES)
     return stats
 
 
@@ -1130,9 +1165,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--zip", type=Path, default=REPO_ROOT / "elevare_slm_data.zip")
     parser.add_argument("--no-zip", action="store_true")
     parser.add_argument("--seed", type=int, default=20261229)
+    parser.add_argument("--splits", nargs="+", choices=sorted(SPLIT_SIZES), default=None,
+                        help="write only these split files (still a full deterministic build; implies --no-zip "
+                             "unless train and valid are both included)")
+    parser.add_argument("--tokenizer", default=TOKENIZER_ID,
+                        help="HF tokenizer id for token statistics (offline cache only), e.g. Qwen/Qwen3-4B")
     args = parser.parse_args(argv)
 
-    stats = generate(args.out_dir, args.seed)
+    stats = generate(args.out_dir, args.seed, splits=args.splits, tokenizer_id=args.tokenizer)
+    if args.splits and not {"train", "valid"} <= set(args.splits):
+        args.no_zip = True
+    if args.tokenizer != TOKENIZER_ID and stats["tokenizer"].startswith("heuristic"):
+        print(f"WARNING: tokenizer {args.tokenizer!r} not in the local HF cache; token stats use the "
+              "chars/3 heuristic", file=sys.stderr)
     ok = stats["validation"]["pass_rate"] == 1.0 and stats["leakage"]["clean"]
     if ok and not args.no_zip:
         stats["zip"] = {"path": str(args.zip), "contents": build_zip(args.out_dir, args.zip)}
@@ -1143,6 +1188,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("\nDATASET REJECTED: validation failures or leakage detected (no zip written).", file=sys.stderr)
         return 1
     rec = stats["tokens"]["recommended_max_seq_length"]
+    if rec is None:
+        print("\nWARNING: tokenizer unavailable offline; the 2048-token budget is UNVERIFIED for this build "
+              "(row content is unaffected). Re-run with a cached tokenizer before training.", file=sys.stderr)
+        return 0
     print(f"\nRecommended: mlx_lm.lora --train --data elevare_slm_data --mask-prompt --max-seq-length {rec}")
     return 0
 

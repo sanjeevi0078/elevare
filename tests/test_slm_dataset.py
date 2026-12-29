@@ -19,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import generate_slm_dataset as gen  # noqa: E402
+
 from contracts.tools import TOOL_REGISTRY  # noqa: E402
 
 
@@ -192,6 +193,10 @@ def test_chat_rows_are_prose_not_json(dataset):
 
 def test_token_budget_never_exceeds_2048(dataset):
     _, stats, _ = dataset
+    with pytest.raises(ValueError):
+        gen.recommend_max_seq_length(2000, 3)
+    if not stats["tokens"]["budget_verified"]:
+        pytest.skip("Qwen tokenizer not in the local HF cache: 2048 budget cannot be certified on this host")
     assert stats["tokens"]["max"] <= gen.MAX_SEQ_CAP
     assert stats["tokens"]["recommended_max_seq_length"] <= gen.MAX_SEQ_CAP
     with pytest.raises(ValueError):
@@ -291,3 +296,17 @@ def test_dataset_tool_rows_carry_uuid_run_ids_and_matching_keys(dataset):
             key = call["arguments"].get("idempotency_key")
             if key is not None:
                 assert key == f"{run_id}:{call['tool_name']}"
+
+
+def test_splits_subset_is_byte_identical_to_full_build(dataset, tmp_path):
+    """`--splits test` (used by the CI eval gate) must reproduce the full build's test.jsonl exactly."""
+    import hashlib
+
+    out, stats, _ = dataset
+    subset_stats = gen.generate(tmp_path / "only_test", splits=["test"])
+    assert sorted(p.name for p in (tmp_path / "only_test").iterdir()) == ["test.jsonl", "test.jsonl.meta.jsonl"]
+    for name in ("test.jsonl", "test.jsonl.meta.jsonl"):
+        full_bytes = (out / name).read_bytes()
+        assert (tmp_path / "only_test" / name).read_bytes() == full_bytes
+    assert subset_stats["sha256"]["test"] == stats["sha256"]["test"] == hashlib.sha256((out / "test.jsonl").read_bytes()).hexdigest()
+    assert subset_stats["written_splits"] == ["test"]

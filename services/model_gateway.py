@@ -25,7 +25,6 @@ Single choke point for all LLM invocations across Elevare:
 
 from __future__ import annotations
 
-import asyncio
 import ipaddress
 import json
 import logging
@@ -1380,6 +1379,38 @@ class ModelGateway:
                     "circuit_breaker_tripped": bool(span_state.get("circuit_breaker_tripped", False)),
                 },
             )
+
+    # =========================================================================
+    # SINGLE-SHOT RAW COMPLETION (Sprint 7: router loop planner + raw-path SLM benchmark)
+    # =========================================================================
+
+    async def complete_messages(
+        self,
+        *,
+        messages: List[Dict[str, str]],
+        schema_model: Optional[Type[BaseModel]] = None,
+        tier: ModelTier = ModelTier.TIER1,
+        task_name: str = "raw_completion",
+        tenant_id: str = "default",
+        budget: Optional[RunBudget] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+    ) -> GatewayResult[str]:
+        """Exactly ONE backend call with the caller's message list: no parsing, no retry, no
+        tier escalation. Air-gap URL guard, circuit breaker, budget and OTel span still apply."""
+        if budget is not None:
+            budget.check_before_step()
+        profile = self.get_profile(tier, max_tokens=max_tokens, temperature=temperature)
+        started = time.perf_counter()
+        with llm_span(f"llm.{task_name}", tenant_id=tenant_id, tier=tier.value, model_id=profile.model_id) as state:
+            raw, prompt_toks, comp_toks = await self._call_backend_async(profile, messages, schema_model)
+            state["prompt_tokens"], state["completion_tokens"] = prompt_toks, comp_toks
+        if budget is not None:
+            budget.record_usage(prompt_toks, comp_toks)
+        return GatewayResult(
+            parsed=raw, raw_text=raw, tier_used=tier, model_id=profile.model_id, prompt_tokens=prompt_toks,
+            completion_tokens=comp_toks, latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
+        )
 
     # =========================================================================
     # FREE-FORM TEXT GENERATION (SYNTHESIS / RAG / REPORT)

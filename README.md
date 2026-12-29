@@ -88,6 +88,19 @@ PYTHONPATH=. pytest tests/ -q
 
 Fifty tests cover the workflow, tools, chat, matching, login and validation. They use a throwaway database. One needs Redis and is skipped without it.
 
+## Evaluate it
+
+Four deterministic gates run in CI (`eval-gate` job): the red-team eval, the retrieval bench, a 28-scenario trajectory eval through the real tool router, policy engine and HITL boundary, and a self-test of the SLM benchmark's graders. These gates check the runtime and the graders. They do not measure model quality.
+
+```bash
+python -m evals.adversarial_security_eval --check
+python evals/retrieval_bench.py --check
+python evals/trajectory_eval.py --check
+python evals/slm_benchmark.py --provider mock --check
+```
+
+To score a real model on the held-out split, point `evals/slm_benchmark.py` at any OpenAI-compatible endpoint. To compare two runs, use `--compare base.json fine_tuned.json`. No live model results are published yet. See [docs/EVAL_BENCHMARKS.md](docs/EVAL_BENCHMARKS.md).
+
 ## What's inside
 
 | Part | Built with |

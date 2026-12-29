@@ -79,3 +79,90 @@ jobs:
       run: |
         export PYTHONPATH=.
         pytest tests/ -v -m "not live_local"
+
+  eval-gate:
+    # Deterministic eval gates (Sprint 7). These gate the RUNTIME and the GRADERS; they are
+    # NOT model scores (live SLM numbers come from evals/slm_benchmark.py --provider openai_compatible).
+    runs-on: ubuntu-latest
+    needs: test
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: elevare
+          POSTGRES_PASSWORD: elevare_test_password
+          POSTGRES_DB: elevare_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U elevare -d elevare_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql+asyncpg://elevare:elevare_test_password@localhost:5432/elevare_test
+      TEST_DATABASE_URL: postgresql+asyncpg://elevare:elevare_test_password@localhost:5432/elevare_test
+      REDIS_URL: redis://localhost:6379/0
+      ENVIRONMENT: testing
+      LLM_PROVIDER: mock
+      ALLOW_REMOTE_PUBLIC_LLM: "false"
+      EMBEDDING_MODE: lexical
+      JWT_SECRET_KEY: ci-test-jwt-secret-key-32-bytes-minimum
+      SECRET_KEY: ci-test-app-secret-key-32-bytes-minimum
+      PYTHONPATH: .
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Python 3.11
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.11"
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+
+    - name: Run Alembic Migrations
+      run: alembic upgrade head
+
+    - name: "Gate 1: adversarial security eval (46/46)"
+      run: python -m evals.adversarial_security_eval --check
+
+    - name: "Gate 2: retrieval bench (hybrid must beat lexical and dense)"
+      run: python evals/retrieval_bench.py --check
+
+    - name: "Gate 3: trajectory eval (28 scenarios + negative controls, real runtime)"
+      run: |
+        mkdir -p "$RUNNER_TEMP/eval"
+        python evals/trajectory_eval.py --check --out "$RUNNER_TEMP/eval/trajectory_eval.json"
+
+    - name: "Gate 4: SLM benchmark grader self-test (mock oracle, NOT a model score)"
+      run: |
+        # The held-out split is never committed: regenerate it byte-identically (sha256 pinned
+        # in evals/baselines/slm_benchmark_mock.json) outside the workspace.
+        python scripts/generate_slm_dataset.py --splits test --out-dir "$RUNNER_TEMP/heldout" --no-zip > /dev/null
+        sha256sum "$RUNNER_TEMP/heldout/test.jsonl"
+        python evals/slm_benchmark.py --provider mock --check \
+          --data "$RUNNER_TEMP/heldout/test.jsonl" --out "$RUNNER_TEMP/eval/slm_benchmark_mock.json"
+
+    - name: Upload eval summaries
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: eval-gate-summaries
+        path: ${{ runner.temp }}/eval/*.json
+        if-no-files-found: warn

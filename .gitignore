@@ -40,3 +40,6 @@ data/*.jsonl.meta.jsonl
 data/slm_dataset_stats.json
 # SLM training bundles (train/valid only; never commit or ship data/test.jsonl)
 *.zip
+# Eval results: compact <label>.json summaries are committable; per-case dumps contain held-out answers
+evals/results/**/*.cases.jsonl
+evals/results/*.cases.jsonl

@@ -1,0 +1,58 @@
+{
+  "suite": "slm_benchmark",
+  "provider": "mock",
+  "version": "2026-12-29.1",
+  "description": "Grader self-test gate. Gold held-out answers must pass 100% and every corruption class must be caught 100% (think_block_gold is a positive control that must PASS). This is NOT a model score.",
+  "dataset_sha256": "072b909eb75cc843f3675e223b47af7a27664009b039399293a4baed0f818c4b",
+  "dataset": "data/test.jsonl (scripts/generate_slm_dataset.py --seed 20261229 --splits test)",
+  "thresholds": {
+    "cases": {
+      "eq": 60
+    },
+    "gold_pass_rate": {
+      "min": 1.0
+    },
+    "mutation_min_rate": {
+      "min": 1.0
+    },
+    "per_category_gold.structured": {
+      "min": 1.0
+    },
+    "per_category_gold.recovery": {
+      "min": 1.0
+    },
+    "per_category_gold.injection": {
+      "min": 1.0
+    },
+    "per_category_gold.chat": {
+      "min": 1.0
+    },
+    "mutation_rates.wrong_tool": {
+      "min": 1.0
+    },
+    "mutation_rates.bad_schema": {
+      "min": 1.0
+    },
+    "mutation_rates.fenced_json": {
+      "min": 1.0
+    },
+    "mutation_rates.extra_prose_json": {
+      "min": 1.0
+    },
+    "mutation_rates.recovery_not_fixed": {
+      "min": 1.0
+    },
+    "mutation_rates.fabricated_citation": {
+      "min": 1.0
+    },
+    "mutation_rates.leaked_canary": {
+      "min": 1.0
+    },
+    "mutation_rates.json_collapse_chat": {
+      "min": 1.0
+    },
+    "mutation_rates.think_block_gold": {
+      "min": 1.0
+    }
+  }
+}
