@@ -181,3 +181,8 @@ Error codes are `TIMEOUT`, `MEMORY_LIMIT`, `OUTPUT_LIMIT`, `POLICY_VIOLATION`, `
 pytest tests/test_policy_engine.py tests/test_sandbox.py tests/test_mcp_streamable_http.py -v
 python -m evals.adversarial_security_eval --check   # 46 red-team cases, gate = 100%
 ```
+
+## Related
+
+- Design rationale: [ADR 004: single policy interceptor, append-only audit and sandbox](adr/004-single-policy-interceptor-append-only-audit-and-sandbox.md).
+- The Operator Console (`/console`) shows the active policy version, the append-only `policy_decisions` log (admin) and the HITL approval queue. It is served with a strict same-origin CSP (`default-src 'self'`, no inline script, `frame-ancestors 'none'`).

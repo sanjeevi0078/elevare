@@ -134,6 +134,17 @@ def _scoped_conversation_key(tenant_id: str, conversation_id: str) -> str:
     return scope_thread_id(tenant_id, conversation_id)
 
 
+def _tool_risk(tool_name: str) -> Dict[str, Any]:
+    """Registry risk metadata for the operator console (unknown tools are shown as unknown)."""
+    from contracts.tools import TOOL_REGISTRY
+
+    spec = TOOL_REGISTRY.get(tool_name)
+    if spec is None:
+        return {"risk_tier": "unknown", "requires_hitl": True, "tool_version": None}
+    return {"risk_tier": spec.annotations.risk_tier.value, "requires_hitl": bool(spec.annotations.requires_hitl),
+            "tool_version": spec.version}
+
+
 def _serialize_approval(approval: ApprovalRequest) -> Dict[str, Any]:
     return {
         "id": approval.id,
@@ -144,6 +155,7 @@ def _serialize_approval(approval: ApprovalRequest) -> Dict[str, Any]:
         "mcp_run_id": approval.mcp_run_id,
         "request_hash": approval.request_hash,
         "tool_name": approval.tool_name,
+        **_tool_risk(approval.tool_name),
         "sanitized_args": approval.sanitized_args,
         "idempotency_key": approval.idempotency_key,
         "status": approval.status,
@@ -590,6 +602,79 @@ async def delete_episodic_memory(
     if not deleted:
         raise NotFoundError(message="Memory not found", resource_type="memory", resource_id=memory_id)
     return {"success": True, "memory_id": memory_id, "purged": True}
+
+
+CITATION_VERIFY_MAX_CHARS = 50_000
+CITATION_VERIFY_MAX_IDS = 100
+
+
+class CitationVerifyRequest(BaseModel):
+    """Verify `[cit:...]` provenance in an answer against the caller's tenant knowledge base."""
+
+    answer: str = Field(..., min_length=1, max_length=CITATION_VERIFY_MAX_CHARS)
+    allowed_citation_ids: Optional[List[str]] = Field(
+        default=None, max_length=CITATION_VERIFY_MAX_IDS,
+        description="The exact retrieval set the answer was generated from. Omitted: every "
+                    "non-quarantined chunk of the caller's tenant counts as allowed.",
+    )
+    require_citation: bool = False
+    model_config = ConfigDict(extra="forbid")
+
+
+@router.post("/citations/verify")
+async def verify_answer_citations(
+    request: CitationVerifyRequest,
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_sync_db),
+):
+    """Citation & provenance inspector. Content is only ever returned for the caller's own
+    tenant: ids owned by another tenant are reported as `cross_tenant` with no excerpt."""
+    from models.memory_models import KnowledgeChunk
+    from services.hybrid_retriever import verify_citations_against_db
+    from services.prompt_injection import extract_citation_ids
+
+    cited = list(dict.fromkeys(extract_citation_ids(request.answer)))
+    if len(cited) > CITATION_VERIFY_MAX_IDS:
+        raise ElevareValidationError(message=f"answer cites more than {CITATION_VERIFY_MAX_IDS} sources")
+    own = {
+        c.citation_id: c
+        for c in db.scalars(
+            select(KnowledgeChunk).where(
+                KnowledgeChunk.tenant_id == principal.tenant_id,
+                KnowledgeChunk.citation_id.in_(cited or [""]),
+            )
+        )
+    }
+    if request.allowed_citation_ids is not None:
+        allowed = [c for c in request.allowed_citation_ids if c not in own or not own[c].quarantined]
+    else:
+        allowed = [cid for cid, c in own.items() if not c.quarantined]
+    result = verify_citations_against_db(db, tenant_id=principal.tenant_id, answer=request.answer,
+                                         allowed_citation_ids=allowed, require_citation=request.require_citation)
+    quarantined = [cid for cid in cited if cid in own and own[cid].quarantined]
+    details = []
+    for cid in cited:
+        chunk = own.get(cid)
+        status_ = ("quarantined" if cid in quarantined else "valid" if cid in result.valid
+                   else "cross_tenant" if cid in result.cross_tenant else "fabricated")
+        details.append({
+            "citation_id": cid,
+            "status": status_,
+            "source": chunk.source_name if chunk else None,
+            "document_id": chunk.document_id if chunk else None,
+            "injection_flag": bool(chunk.injection_flag) if chunk else None,
+            "excerpt": chunk.content[:280] if chunk and not chunk.quarantined else None,
+        })
+    return {
+        "ok": result.ok and not quarantined,
+        "cited": cited,
+        "valid": [c for c in result.valid if c not in quarantined],
+        "fabricated": [c for c in result.fabricated if c not in quarantined],
+        "cross_tenant": result.cross_tenant,
+        "quarantined": quarantined,
+        "uncited_answer": result.uncited_answer,
+        "citations": details,
+    }
 
 
 @router.post("/artifacts/pdf", status_code=status.HTTP_201_CREATED)

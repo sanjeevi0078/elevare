@@ -41,7 +41,9 @@ The **Dynamic Roadmap Generator** transforms empty idea dropdowns into a **Perso
 
 ### 🎨 Frontend Components
 
-#### 1. **Roadmap Page** (`templates/roadmap-dynamic.html`)
+> **Sprint 8 note:** the legacy template/static founder UI described here was retired. The backend API above is unchanged; the only UI is now the Operator Console at `/console` (see `docs/adr/` and `README.md`).
+
+#### 1. **Roadmap Page** (legacy template, retired in Sprint 8)
 - **Features**:
   - Idea selector dropdown
   - Loading state with AI animation

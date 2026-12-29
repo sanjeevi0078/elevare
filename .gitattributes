@@ -1,0 +1,21 @@
+# Normalise line endings for text; never touch binaries.
+* text=auto eol=lf
+*.pdf   binary
+*.pptx  binary
+*.png   binary
+*.jpg   binary
+*.ico   binary
+*.drawio linguist-documentation
+
+# GitHub Linguist: documentation and the archived academic report are prose, not product code.
+docs/**                      linguist-documentation
+elevare-technical-report/**  linguist-documentation
+*.md                         linguist-documentation
+
+# Generated / data files are not hand-written code.
+services/founder_datasets/** linguist-generated
+evals/baselines/*.json       linguist-generated=false
+migrations/versions/*.py     linguist-generated=false
+
+# The operator console is first-party code and must stay visible in language stats.
+console/**                   linguist-vendored=false linguist-detectable=true

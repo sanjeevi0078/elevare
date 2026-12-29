@@ -79,7 +79,9 @@ Transformed the static, dummy roadmap into an **intelligent, AI-generated person
    - `GET /roadmap/user/{user_id}` - List all user roadmaps
    - Groq AI integration with domain-specific prompts
 
-2. **`/templates/roadmap-dynamic.html`** (470 lines)
+> **Sprint 8 note:** the legacy template/static founder UI described here was retired. The backend API above is unchanged; the only UI is now the Operator Console at `/console` (see `docs/adr/` and `README.md`).
+
+2. **Legacy roadmap page** (retired in Sprint 8)
    - Beautiful animated timeline UI
    - Idea selector dropdown
    - Loading states with AI animation

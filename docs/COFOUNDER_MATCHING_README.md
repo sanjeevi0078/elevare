@@ -82,11 +82,10 @@ POST /matching/find-cofounders
 - `services/cofounder_matching_engine.py` - Core matching logic
 - `services/founder_datasets/dummy_founders.json` - Sample dataset
 - `api/matching.py` - New `/find-cofounders` endpoint
-- `static/js/api-client.js` - API client method
+
+> **Sprint 8 note:** the legacy template/static founder UI described here was retired. The backend API above is unchanged; the only UI is now the Operator Console at `/console` (see `docs/adr/` and `README.md`).
 
 ### Frontend
-- `static/js/cofounder.js` - `findCofoundersByIdea()` function
-- `static/js/dashboard.js` - `findCofoundersForIdea()` trigger
 - Updated match cards to show external profile links
 
 ## Usage

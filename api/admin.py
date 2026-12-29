@@ -141,6 +141,50 @@ async def query_knowledge_get(
     return service.query_knowledge(q, n, tenant_id=principal.tenant_id)
 
 
+@router.get("/chunks")
+async def list_chunks(
+    flagged: Optional[bool] = Query(default=None, description="filter on the ingest-time injection flag"),
+    quarantined: Optional[bool] = Query(default=None, description="filter on quarantine status"),
+    limit: int = Query(default=50, ge=1, le=100),
+    principal: Principal = Depends(require_role("admin")),
+    db: Session = Depends(get_sync_db),
+) -> dict:
+    """Provenance view for the operator console: citation ids, sources, injection flags and
+    quarantine status of the admin's OWN tenant chunks (quarantined content is never returned)."""
+    from sqlalchemy import select
+
+    from models.memory_models import KnowledgeChunk
+
+    stmt = (
+        select(KnowledgeChunk)
+        .where(KnowledgeChunk.tenant_id == principal.tenant_id)
+        .order_by(KnowledgeChunk.created_at.desc(), KnowledgeChunk.chunk_index)
+        .limit(limit)
+    )
+    if flagged is not None:
+        stmt = stmt.where(KnowledgeChunk.injection_flag.is_(flagged))
+    if quarantined is not None:
+        stmt = stmt.where(KnowledgeChunk.quarantined.is_(quarantined))
+    rows = db.scalars(stmt).all()
+    return {
+        "chunks": [
+            {
+                "citation_id": c.citation_id,
+                "document_id": c.document_id,
+                "source": c.source_name,
+                "chunk_index": c.chunk_index,
+                "injection_flag": bool(c.injection_flag),
+                "quarantined": bool(c.quarantined),
+                "expires_at": c.expires_at.isoformat() if c.expires_at else None,
+                "created_at": c.created_at.isoformat() if c.created_at else None,
+                "excerpt": None if c.quarantined else c.content[:200],
+            }
+            for c in rows
+        ],
+        "limit": limit,
+    }
+
+
 @router.get("/stats")
 async def get_knowledge_stats(
     principal: Principal = Depends(require_role("admin")),

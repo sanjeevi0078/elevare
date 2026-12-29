@@ -174,7 +174,17 @@ class TestMatchingEndpoints:
 
 class TestHealthCheck:
     def test_root_endpoint(self, client: TestClient):
-        response = client.get("/")
+        # Probes / API clients (no explicit HTML preference) get a JSON index.
+        response = client.get("/", headers={"Accept": "application/json"})
         assert response.status_code == 200
-        assert "text/html" in response.headers.get("content-type", "")
-        assert "Elevare" in response.text
+        body = response.json()
+        assert body["console"] == "/console" and body["health"] == "/health"
+        assert client.get("/").headers["content-type"].startswith("application/json")  # Accept: */*
+
+    def test_root_redirects_browsers_to_operator_console(self, client: TestClient):
+        browser = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        response = client.get("/", headers={"Accept": browser}, follow_redirects=False)
+        assert response.status_code == 307
+        assert response.headers["location"] == "/console"
+        page = client.get("/", headers={"Accept": browser})
+        assert page.status_code == 200 and "Operator Console" in page.text

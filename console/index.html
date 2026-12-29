@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Elevare Operator Console</title>
+  <link rel="stylesheet" href="/console/assets/console.css">
+  <script type="module" src="/console/assets/console.js"></script>
+</head>
+<body>
+  <header class="bar">
+    <strong>Elevare</strong><span class="muted">Operator Console</span>
+    <span id="who" class="muted right"></span>
+    <button id="logout" class="link" hidden>Sign out</button>
+  </header>
+
+  <section id="login" class="card narrow">
+    <h1>Sign in</h1>
+    <form id="login-form">
+      <label>Email <input name="username" type="email" autocomplete="username" required></label>
+      <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+      <button type="submit">Sign in</button>
+      <p id="login-error" class="error" role="alert"></p>
+    </form>
+  </section>
+
+  <main id="app" hidden>
+    <nav class="tabs" role="tablist">
+      <button role="tab" data-view="runs" aria-selected="true">Runs &amp; trace</button>
+      <button role="tab" data-view="approvals">Approvals</button>
+      <button role="tab" data-view="citations">Citations &amp; memory</button>
+      <button role="tab" data-view="policy" data-admin>Policy &amp; audit</button>
+    </nav>
+
+    <section id="view-runs" class="view">
+      <div class="card">
+        <h2>Start a durable run</h2>
+        <form id="run-form">
+          <label>Raw idea <textarea name="raw_idea" minlength="10" maxlength="5000" rows="3" required></textarea></label>
+          <label>Team room <input name="team_id" value="default" maxlength="128"></label>
+          <button type="submit">Submit run</button>
+        </form>
+        <form id="open-run-form" class="inline">
+          <label>Open run id <input name="run_id" maxlength="64" required></label>
+          <button type="submit" class="secondary">Open</button>
+        </form>
+      </div>
+      <div class="card">
+        <h2>Run <code id="run-id">-</code> <span id="run-status" class="pill">idle</span></h2>
+        <ol id="trace" class="trace"></ol>
+        <h3>Result</h3>
+        <pre id="run-result" class="pre"></pre>
+      </div>
+      <div class="card">
+        <h2>Artifact</h2>
+        <form id="artifact-form" class="inline">
+          <label>Artifact id <input name="artifact_id" maxlength="128" required></label>
+          <button type="submit" class="secondary">Fetch</button>
+        </form>
+        <pre id="artifact" class="pre"></pre>
+      </div>
+    </section>
+
+    <section id="view-approvals" class="view" hidden>
+      <div class="card">
+        <h2>HITL approval queue <button id="approvals-refresh" class="secondary small">Refresh</button></h2>
+        <label class="inline">Status
+          <select id="approval-status">
+            <option value="PENDING">Pending</option><option value="APPROVED">Approved</option>
+            <option value="REJECTED">Rejected</option><option value="">All</option>
+          </select>
+        </label>
+        <table class="table">
+          <thead><tr><th>Tool</th><th>Risk</th><th>Source</th><th>Arguments (sanitized)</th><th>Requested</th><th></th></tr></thead>
+          <tbody id="approvals"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="view-citations" class="view" hidden>
+      <div class="card">
+        <h2>Verify citations</h2>
+        <form id="verify-form">
+          <label>Answer containing <code>[cit:...]</code> markers
+            <textarea name="answer" rows="4" maxlength="50000" required></textarea></label>
+          <label>Allowed citation ids (optional, comma separated: the retrieval set)
+            <input name="allowed"></label>
+          <button type="submit">Verify</button>
+        </form>
+        <p id="verify-summary"></p>
+        <table class="table"><thead><tr><th>Citation</th><th>Status</th><th>Source</th><th>Injection flag</th><th>Excerpt</th></tr></thead>
+          <tbody id="verify-rows"></tbody></table>
+      </div>
+      <div class="card" data-admin>
+        <h2>Knowledge chunks <button id="chunks-refresh" class="secondary small">Refresh</button></h2>
+        <label class="inline"><input type="checkbox" id="chunks-flagged"> Only injection-flagged / quarantined</label>
+        <table class="table"><thead><tr><th>Citation</th><th>Source</th><th>Flag</th><th>Quarantined</th><th>Excerpt</th></tr></thead>
+          <tbody id="chunks"></tbody></table>
+      </div>
+      <div class="card">
+        <h2>Episodic memory <button id="memory-refresh" class="secondary small">Refresh</button></h2>
+        <form id="memory-form" class="inline"><label>Search <input name="q" maxlength="500"></label>
+          <button type="submit" class="secondary">Search</button></form>
+        <table class="table"><thead><tr><th>Memory</th><th>Type</th><th>Summary</th></tr></thead>
+          <tbody id="memory"></tbody></table>
+      </div>
+    </section>
+
+    <section id="view-policy" class="view" hidden>
+      <div class="card">
+        <h2>Active policy</h2>
+        <p>Version <code id="policy-version">-</code> · sha256 <code id="policy-sha">-</code></p>
+        <table class="table"><thead><tr><th>Node</th><th>Allowed tools</th></tr></thead><tbody id="policy-nodes"></tbody></table>
+      </div>
+      <div class="card">
+        <h2>Audit log (append-only) <button id="audit-refresh" class="secondary small">Refresh</button></h2>
+        <label class="inline">Effect
+          <select id="audit-effect"><option value="">All</option><option>allow</option><option>deny</option>
+            <option>require_approval</option></select></label>
+        <table class="table"><thead><tr><th>When</th><th>Tool</th><th>Node</th><th>Effect</th><th>Rule</th><th>Resolution</th></tr></thead>
+          <tbody id="audit"></tbody></table>
+      </div>
+    </section>
+  </main>
+  <p id="toast" class="toast" role="status" hidden></p>
+</body>
+</html>

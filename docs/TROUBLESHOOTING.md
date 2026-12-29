@@ -102,11 +102,8 @@
 
 ### Files Modified:
 - `api/agent.py` (line 169): Added `dimension_explanations` to response
-- `static/js/intake.js` (lines 406-530): `displayDimensionalAnalysis()` with Explain buttons
-- `static/js/intake.js` (lines 962-1011): `openExplanation()` / `closeExplanation()` functions
-- `templates/intake.html` (lines 215-250): XAI modal HTML
-- `templates/cofounder.html` (lines 97-105): Instructional UI
-- `static/js/cofounder.js` (line 337): Hide instructions on match load
+> **Sprint 8 note:** the legacy template/static founder UI described here was retired. The backend API above is unchanged; the only UI is now the Operator Console at `/console` (see `docs/adr/` and `README.md`).
+
 
 ### What the Console Should Show:
 

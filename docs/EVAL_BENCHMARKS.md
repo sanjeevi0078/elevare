@@ -197,3 +197,8 @@ python evals/slm_benchmark.py ... --samples 5 --k 1 3 --label elevare-slm-4b-p5
 Each run writes a compact summary to `evals/results/<label>.json` (commit it) and per-case outputs to `evals/results/<label>.cases.jsonl` (gitignored, because it contains held-out answers). `--use-local-judge` adds an optional chat judge. It must first score ≥ 90% agreement on a calibration set (gold answers must be judged GOOD; JSON collapses and swapped answers must be judged BAD); below that it is marked `uncalibrated` and its score is dropped. It never gates.
 
 **Tokenizer caveat:** the 2048-token budget was verified with the Qwen2.5-1.5B tokenizer, the only Qwen tokenizer in the local HF cache. Qwen3-4B's tokenizer is not cached here. Before training, re-check with `python scripts/generate_slm_dataset.py --tokenizer Qwen/Qwen3-4B --no-zip`. Without a cached tokenizer the generator now reports the budget as **unverified** instead of failing.
+
+## Related
+
+- Design rationale: [ADR 005: stateless Streamable HTTP MCP and eval-driven CI gates](adr/005-stateless-streamable-http-mcp-and-eval-driven-ci-gates.md), [ADR 003: hybrid retrieval](adr/003-hybrid-postgres-retrieval-and-context-compaction-over-chromadb.md).
+- Inspect citations, quarantined chunks and the policy audit log interactively in the Operator Console (`/console`).

@@ -70,7 +70,9 @@ The **AI Event Scout** is a revolutionary solution to the "Startup Inactivity" p
   }
   ```
 
-#### 3. **Frontend** (`static/js/events.js`)
+> **Sprint 8 note:** the legacy template/static founder UI described here was retired. The backend API above is unchanged; the only UI is now the Operator Console at `/console` (see `docs/adr/` and `README.md`).
+
+#### 3. **Frontend** (legacy events page, retired in Sprint 8)
 - **Auto-loads** on page visit using user preferences from localStorage
 - **Renders** event cards dynamically with:
   - Category badges (Conference, Pitch, Networking, Workshop)

@@ -1,1 +1,0 @@
-# FastAPI Elevare Application

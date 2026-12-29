@@ -151,17 +151,23 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         response.headers["X-XSS-Protection"] = "1; mode=block"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         
-        # Content Security Policy
-        if settings.is_production:
-            response.headers["Content-Security-Policy"] = (
-                "default-src 'self'; "
-                "script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://cdnjs.cloudflare.com; "
-                "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; "
-                "font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com; "
-                "img-src 'self' data: https:; "
-                "connect-src 'self'"
-            )
-        
+        # Content Security Policy. The legacy CDN-based UI was retired in Sprint 8: everything we
+        # serve is same-origin with no inline script. Routes that set their own CSP (the operator
+        # console sets it in every environment) keep it; FastAPI's Swagger/ReDoc pages load their
+        # bundles from jsDelivr, so only those two paths get that allowance.
+        if settings.is_production and "Content-Security-Policy" not in response.headers:
+            if request.url.path in ("/docs", "/redoc"):
+                response.headers["Content-Security-Policy"] = (
+                    "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+                    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; img-src 'self' data: https:; "
+                    "connect-src 'self'; frame-ancestors 'none'"
+                )
+            else:
+                response.headers["Content-Security-Policy"] = (
+                    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+                    "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+                )
+
         # HSTS (only in production with HTTPS)
         if settings.is_production:
             response.headers["Strict-Transport-Security"] = (

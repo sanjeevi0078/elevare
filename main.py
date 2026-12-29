@@ -21,9 +21,7 @@ from exceptions import ElevareException
 
 # FastAPI imports
 from fastapi import FastAPI, Request, Depends, Response
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
-from fastapi.templating import Jinja2Templates
+from fastapi.responses import JSONResponse, RedirectResponse
 
 from observability.telemetry import get_telemetry, init_telemetry, render_prometheus_metrics
 from security import Principal, get_current_principal, require_role
@@ -42,6 +40,7 @@ from api.events import router as events_router
 from api.admin import router as admin_router
 from api.policy import router as policy_router
 from api.mcp import router as mcp_router
+from api.console import router as console_router
 
 
 # ==========================================
@@ -147,6 +146,24 @@ async def lifespan(app: FastAPI):
 # APPLICATION FACTORY
 # ==========================================
 
+def _prefers_html(accept: str) -> bool:
+    """True when text/html is explicitly preferred over JSON (q-values honoured; */* alone is not)."""
+    best: dict = {}
+    for part in accept.lower().split(","):
+        media, _, params = part.strip().partition(";")
+        q = 1.0
+        for p in params.split(";"):
+            k, _, v = p.strip().partition("=")
+            if k == "q":
+                try:
+                    q = float(v)
+                except ValueError:
+                    q = 0.0
+        best[media.strip()] = max(q, best.get(media.strip(), 0.0))
+    html = max(best.get("text/html", 0.0), best.get("application/xhtml+xml", 0.0))
+    return html > 0 and html >= best.get("application/json", 0.0)
+
+
 def create_application() -> FastAPI:
     """
     Application factory pattern.
@@ -189,16 +206,8 @@ def create_application() -> FastAPI:
     app.include_router(policy_router, prefix="/api/v1", tags=["Admin - Policy"])
     # Sprint 6: remote stateless Streamable HTTP MCP server (path freed in Sprint 1)
     app.include_router(mcp_router)
-    
-    # Mount static files
-    static_dir = Path(__file__).parent / "static"
-    if static_dir.exists():
-        app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
-        app.mount("/assets", StaticFiles(directory=str(static_dir)), name="assets")
-    
-    # Setup templates
-    templates_dir = Path(__file__).parent / "templates"
-    templates = Jinja2Templates(directory=str(templates_dir))
+    # Sprint 8: operator console (static page over the JWT APIs; legacy template UI retired)
+    app.include_router(console_router)
     
     # ==========================================
     # HEALTH & STATUS ENDPOINTS
@@ -245,74 +254,21 @@ def create_application() -> FastAPI:
                 payload, content_type = render_prometheus_metrics()
                 return Response(content=payload, media_type=content_type)
     
-    @app.get("/", response_class=HTMLResponse, tags=["Frontend"])
+    @app.get("/", tags=["Frontend"])
     async def root(request: Request):
-        """Landing page"""
-        return templates.TemplateResponse(request=request, name="index.html")
-    
-    # ==========================================
-    # FRONTEND ROUTES
-    # ==========================================
-    
-    @app.get("/login", response_class=HTMLResponse, tags=["Frontend"])
-    async def login(request: Request):
-        return templates.TemplateResponse(request=request, name="login.html")
-    
-    @app.get("/intake", response_class=HTMLResponse, tags=["Frontend"])
-    async def intake(request: Request):
-        return templates.TemplateResponse(request=request, name="intake.html")
-    
-    @app.get("/roadmap", response_class=HTMLResponse, tags=["Frontend"])
-    async def roadmap(request: Request):
-        return templates.TemplateResponse(request=request, name="roadmap-dynamic.html")
-    
-    @app.get("/dashboard", response_class=HTMLResponse, tags=["Frontend"])
-    @app.get("/user", response_class=HTMLResponse, tags=["Frontend"])
-    async def dashboard(request: Request):
-        return templates.TemplateResponse(request=request, name="user.html")
-    
-    @app.get("/cofounder", response_class=HTMLResponse, tags=["Frontend"])
-    async def cofounder(request: Request):
-        return templates.TemplateResponse(request=request, name="cofounder.html")
-    
-    @app.get("/cofounder-simple", response_class=HTMLResponse, tags=["Frontend"])
-    async def cofounder_simple(request: Request):
-        """Simplified cofounder matching page for testing"""
-        if settings.is_production:
-            return JSONResponse(
-                status_code=404,
-                content={"error": "Page not available in production"}
-            )
-        return templates.TemplateResponse(request=request, name="cofounder_simple.html")
-    
-    @app.get("/profile-setup", response_class=HTMLResponse, tags=["Frontend"])
-    async def profile_setup(request: Request):
-        return templates.TemplateResponse(request=request, name="profile-setup.html")
-    
-    @app.get("/profile", response_class=HTMLResponse, tags=["Frontend"])
-    async def profile(request: Request):
-        return templates.TemplateResponse(request=request, name="profile.html")
-    
-    @app.get("/features", response_class=HTMLResponse, tags=["Frontend"])
-    async def features(request: Request):
-        return templates.TemplateResponse(request=request, name="features.html")
-    
-    @app.get("/events", response_class=HTMLResponse, tags=["Frontend"])
-    async def events(request: Request):
-        return templates.TemplateResponse(request=request, name="events.html")
-    
-    @app.get("/mentorship", response_class=HTMLResponse, tags=["Frontend"])
-    async def mentorship(request: Request):
-        return templates.TemplateResponse(request=request, name="mentorship.html")
-    
-    @app.get("/idea-wall", response_class=HTMLResponse, tags=["Frontend"])
-    async def idea_wall(request: Request):
-        return templates.TemplateResponse(request=request, name="idea-wall.html")
-    
-    @app.get("/systems", response_class=HTMLResponse, tags=["Frontend"])
-    async def systems(request: Request):
-        return templates.TemplateResponse(request=request, name="systems.html")
-    
+        """Browsers (Accept prefers text/html) go to the Operator Console; probes and API
+        clients get a small JSON index."""
+        if _prefers_html(request.headers.get("accept", "")):
+            return RedirectResponse(url="/console", status_code=307)
+        return {
+            "app": settings.APP_NAME,
+            "version": settings.APP_VERSION,
+            "console": "/console",
+            "health": "/health",
+            "docs": "/docs",
+            "mcp": "/mcp",
+        }
+
     return app
 
 

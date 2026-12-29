@@ -2,129 +2,170 @@
 
 # Elevare
 
-**Type a startup idea in plain words. A LangGraph workflow carries it through six steps and writes the report.**
+**A durable, policy-gated agent runtime for startup founders. It runs on a local small language model, and every tool call passes one audited choke point.**
 
 [![CI](https://github.com/sanjeevi0078/elevare/actions/workflows/ci.yml/badge.svg)](https://github.com/sanjeevi0078/elevare/actions/workflows/ci.yml)
 [![Docker build](https://github.com/sanjeevi0078/elevare/actions/workflows/docker-build.yml/badge.svg)](https://github.com/sanjeevi0078/elevare/actions/workflows/docker-build.yml)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-7a2e20)](requirements.txt)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-7a2e20)](requirements.txt)
 [![License: MIT](https://img.shields.io/badge/license-MIT-7a2e20)](LICENSE)
 
-> **Status: prototype.** It runs locally and has integration tests. It is not deployed and has no real users.
+A founder types a raw idea. A checkpointed LangGraph workflow validates it, scores it on eight dimensions, finds cofounders, maps funding and legal requirements, and pauses for a human before anything leaves the system. External agents can call the same 11 tools over MCP, under the same rules.
 
-## What happens to an idea
+> **Status: engineering prototype.** It has 330+ tests and four deterministic CI eval gates. It is not deployed and has no real users. Live model-quality numbers are still pending (see [Evaluation](#evaluation)).
+
+## Architecture
 
 ```mermaid
 flowchart LR
-    I(["Raw idea"]) --> A["1. Idea<br/>validation"]
-    A --> B["2. Dimensional<br/>analysis"]
-    B --> C["3. Team<br/>building"]
-    C --> D["4. Funding<br/>analysis"]
-    D --> E["5. Legal<br/>compliance"]
-    E --> F["6. Final<br/>report"]
+    subgraph Ingress
+        C[Operator Console<br/>/console] --> API
+        X[External agents<br/>POST /mcp] --> API
+        API[FastAPI<br/>JWT · RBAC · tenant scope]
+    end
+    API --> Q[(Redis Streams)] --> W[Durable worker]
+    W --> G[LangGraph durable graph<br/>Postgres checkpoints]
+    R[Tool router loop<br/>internal runtime · bounded steps<br/>graded by the trajectory eval]
+    G & R --> MG[ModelGateway<br/>local OpenAI-compatible SLM<br/>Tier-1 → Tier-2 · air-gap guard]
+    API -- MCP dispatcher --> PI
+    G & R --> PI{{Policy interceptor<br/>policy-as-code · append-only audit<br/>HITL for Tier-2 · idempotency ledger}}
+    PI --> SB[Sandbox<br/>Docker, no network]
+    PI --> RAG[Hybrid RAG<br/>FTS + pgvector · RRF · verified citations]
+    PI --> EXT[External effects<br/>email · team notify]
+    PG[(PostgreSQL<br/>runs · checkpoints · ledger · audit · KB · memory)]
+    G -.-> PG
+    PI -.-> PG
+    RAG -.-> PG
+    MG & PI & G -. OTLP .-> PH[Arize Phoenix<br/>OpenTelemetry traces]
 ```
 
-Each step reads and adds to one typed state, so the report can use everything found earlier. The language model is Llama 3.3 70B, hosted on Groq.
+The decisions behind each box are recorded in five ADRs:
 
-## Use its tools from another AI
-
-Elevare also runs as an [MCP](https://modelcontextprotocol.io) server, so an MCP client can call its 11 tools directly. Tools that send messages need a person to approve them first:
-
-| Tool | What it does |
+| | Decision |
 |---|---|
-| `validate_and_score_idea` | Refines an idea and scores it from 0 to 5 |
-| `score_idea_dimensions` | Scores an idea on each dimension, with reasons |
-| `find_compatible_cofounders` | Lists people whose skills and interests fit |
-| `get_market_profile` | Reads market interest from Google Trends |
-| `ecosystem_discovery_tool` | Answers startup questions from a small document library |
-| `find_funding_options` | Suggests funding routes for a stage and sector |
-| `analyze_legal_requirements` | Lists legal points to check |
-| `run_unit_economics_model` | Works out LTV, CAC payback, runway and market size in a sandbox |
-| `extract_document_text` | Reads text from an uploaded PDF in a sandbox |
-| `send_team_notification` | Posts an update to a team's live chat (needs approval) |
-| `send_connection_email` | Sends an introduction to a cofounder in your workspace (needs approval) |
+| [ADR 001](docs/adr/001-postgres-durable-execution-over-sqlite-and-temporal.md) | PostgreSQL durable execution over SQLite and Temporal |
+| [ADR 002](docs/adr/002-airgapped-local-slm-gateway-over-paid-cloud-apis.md) | Air-gapped local SLM gateway over paid cloud APIs |
+| [ADR 003](docs/adr/003-hybrid-postgres-retrieval-and-context-compaction-over-chromadb.md) | Hybrid PostgreSQL retrieval and context compaction over ChromaDB |
+| [ADR 004](docs/adr/004-single-policy-interceptor-append-only-audit-and-sandbox.md) | One policy interceptor, append-only audit, isolated sandbox |
+| [ADR 005](docs/adr/005-stateless-streamable-http-mcp-and-eval-driven-ci-gates.md) | Stateless Streamable HTTP MCP and eval-driven CI gates |
 
-<details>
-<summary><b>Connect an MCP client</b></summary>
-<br>
+## What changed (v1 → v2)
 
-The production MCP server is the remote, stateless Streamable HTTP endpoint `POST /mcp`. It needs an Elevare access token, and every call goes through the policy interceptor. See [docs/MCP_SERVER.md](docs/MCP_SERVER.md).
+| | v1 prototype | v2 (this repo) |
+|---|---|---|
+| Model | Llama 3.3 70B on Groq (API key, data leaves the box) | Local Qwen3-4B / fine-tune target `elevare-slm-4b` behind an air-gapped gateway; deterministic mock for dev and CI |
+| State | In-process graph, SQLite | PostgreSQL checkpoints, Redis Streams worker, crash-resume, SSE replay |
+| Side effects | Fire-and-forget | Idempotency ledger (`<run_id>:<tool>`), human approval, `request_hash`-bound approvals |
+| Authorization | Scattered checks | One interceptor: contract → policy → audit → HITL → execute |
+| Retrieval | ChromaDB, no provenance | Tenant-scoped hybrid search in Postgres, quarantined injections, verified `[cit:…]` citations |
+| Tenancy | None | JWT + RBAC, tenant-scoped rows, checkpoints and MCP |
+| MCP | stdio with ambient credentials | Stateless Streamable HTTP `POST /mcp`, per-call identity, same policy |
+| UI | 15 template pages, CDN scripts | One Operator Console with a strict same-origin CSP |
+| Quality signal | Unit tests | 330+ tests plus 4 eval gates (red team, retrieval, trajectories, grader self-test) |
 
-```json
-{
-  "mcpServers": {
-    "elevare": {
-      "type": "http",
-      "url": "https://your-elevare-host/mcp",
-      "headers": { "Authorization": "Bearer <elevare access token>" }
-    }
-  }
-}
-```
+## Quickstart
 
-`mcp_server.py` is a deprecated stdio shim for local development only. It refuses to run in production and needs `ELEVARE_MCP_TOKEN`.
-
-</details>
-
-## Run it
-
-You need Python 3.10 or newer and a free [Groq API key](https://console.groq.com). Redis is optional and only caches market data.
+### Zero keys, zero GPU (mock model)
 
 ```bash
 git clone https://github.com/sanjeevi0078/elevare.git && cd elevare
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-
-printf 'GROQ_API_KEY=your-key\nUSE_SQLITE=true\n' > .env
-uvicorn main:app --reload
+cp .env.example .env                    # LLM_PROVIDER=mock by default; set SECRET_KEY / JWT_SECRET_KEY,
+                                        # and point DATABASE_URL at localhost:5432 when running uvicorn on the host
+docker compose up -d db redis phoenix   # PostgreSQL (pgvector), Redis, Arize Phoenix on :6006
+python -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
+export PYTHONPATH=. && alembic upgrade head
+uvicorn main:app --reload               # API + Operator Console at http://localhost:8000/console
+python -m workers.agent_worker          # second shell: executes durable runs
 ```
 
-Open http://localhost:8000 for the app, or http://localhost:8000/docs for the API.
+Or run everything in containers with `docker compose up --build` (backend, worker, db, redis, phoenix). Register a user through `POST /api/v1/auth/register` (see `/docs`), then sign in at `/console`.
+
+### A real local model on your tailnet (MLX)
+
+```bash
+# On an Apple-silicon Mac on your Tailscale network:
+mlx_lm.server --model mlx-community/Qwen3-4B-4bit --host 0.0.0.0 --port 8080
+
+# On the Elevare host (.env):
+LLM_PROVIDER=openai_compatible
+LLM_BASE_URL=http://<mac>.<tailnet>.ts.net:8080/v1   # or http://100.x.y.z:8080/v1
+TIER1_MODEL=mlx-community/Qwen3-4B-4bit
+```
+
+The gateway accepts only loopback, RFC 1918, Tailscale CGNAT (`100.64.0.0/10`) and `*.ts.net` endpoints. Public hosts are refused unless `ALLOW_REMOTE_PUBLIC_LLM=true`.
+
+## Operator Console
+
+`/console` is a single dependency-free page (`console/`) over the real JWT APIs. It has four views:
+
+- **Runs & live trace:** submit a durable run, follow node events from the SSE stream (resumes with `Last-Event-ID`), inspect results and artifacts.
+- **Approvals:** the HITL queue for graph and MCP approvals, with sanitized arguments and tool risk tier, and one-click approve or reject.
+- **Citations & memory:** verify `[cit:…]` provenance (valid, fabricated, cross-tenant, quarantined), browse flagged or quarantined chunks (admin), and search episodic memory.
+- **Policy & audit (admin):** the active policy version, hash and node allowlists, and the append-only `policy_decisions` log.
+
+`GET /` sends browsers to the console. Probes and API clients get a small JSON index, and health checks live at `/health`.
+
+## Evaluation
+
+### Deterministic CI gates (passing today)
+
+The `eval-gate` CI job runs four gates. They check the runtime and the graders, not model quality:
+
+```bash
+python -m evals.adversarial_security_eval --check      # 46/46 red-team cases: policy, sandbox, injection, MCP
+python evals/retrieval_bench.py --check                # hybrid beats lexical and dense (Recall@5 1.000, MRR 0.964)
+python evals/trajectory_eval.py --check                # 28 scenarios through the real runtime + 6 negative controls caught
+python evals/slm_benchmark.py --provider mock --check  # grader self-test: gold 100%, every corruption class caught
+```
+
+### Live SLM benchmark (ready for results: stock Qwen3-4B vs fine-tuned `elevare-slm-4b`)
+
+These numbers are pending and have not been published.
+
+```bash
+python evals/slm_benchmark.py --provider openai_compatible --base-url http://127.0.0.1:8080/v1 \
+  --model <model> --label qwen3-4b-base                       # raw single-shot = headline model quality
+python evals/slm_benchmark.py ... --path gateway --label ...  # production path: retries + Tier-2 fallback rate
+python evals/slm_benchmark.py --compare evals/results/qwen3-4b-base.json evals/results/elevare-slm-4b.json
+```
+
+The benchmark covers 60 held-out cases (30 structured/tool, 12 recovery, 9 injection, 9 chat), all graded deterministically. The methodology, and why mock numbers are never reported as model scores, is in [docs/EVAL_BENCHMARKS.md](docs/EVAL_BENCHMARKS.md).
 
 ## Test it
 
 ```bash
-PYTHONPATH=. pytest tests/ -q
+PYTHONPATH=. pytest tests/ -v -m "not live_local"    # needs PostgreSQL (TEST_DATABASE_URL); Redis is faked
 ```
 
-Fifty tests cover the workflow, tools, chat, matching, login and validation. They use a throwaway database. One needs Redis and is skipped without it.
+## MCP
 
-## Evaluate it
+Point any MCP client at the stateless Streamable HTTP endpoint with an Elevare access token:
 
-Four deterministic gates run in CI (`eval-gate` job): the red-team eval, the retrieval bench, a 28-scenario trajectory eval through the real tool router, policy engine and HITL boundary, and a self-test of the SLM benchmark's graders. These gates check the runtime and the graders. They do not measure model quality.
-
-```bash
-python -m evals.adversarial_security_eval --check
-python evals/retrieval_bench.py --check
-python evals/trajectory_eval.py --check
-python evals/slm_benchmark.py --provider mock --check
+```json
+{ "mcpServers": { "elevare": { "type": "http", "url": "https://your-elevare-host/mcp",
+  "headers": { "Authorization": "Bearer <elevare access token>" } } } }
 ```
 
-To score a real model on the held-out split, point `evals/slm_benchmark.py` at any OpenAI-compatible endpoint. To compare two runs, use `--compare base.json fine_tuned.json`. No live model results are published yet. See [docs/EVAL_BENCHMARKS.md](docs/EVAL_BENCHMARKS.md).
+There are 11 tools. Two of them, `send_team_notification` and `send_connection_email`, return `APPROVAL_REQUIRED` until a human approves them in the console. See [docs/MCP_SERVER.md](docs/MCP_SERVER.md).
 
-## What's inside
-
-| Part | Built with |
-|---|---|
-| Workflow and memory | LangGraph, SQLite |
-| Document answers | ChromaDB, sentence-transformers, five guides in `startup_docs/` |
-| API and live chat | FastAPI, WebSockets |
-| Storage | SQLAlchemy with PostgreSQL or SQLite, Redis cache |
-| Integration | MCP over stdio |
+## Repository map
 
 ```
-api/            FastAPI routers
-services/       workflow, tools, matching, document library
-startup_docs/   the guides the assistant answers from
-mcp_server.py   dev-only stdio shim (production MCP: POST /mcp)
-tests/          test suite
-docs/           deployment, Docker and troubleshooting guides
-docs/devlog/    notes written while building, kept as they were
+api/            FastAPI routers (agent runs, approvals, MCP, admin policy/KB, console, founder APIs)
+services/       model gateway, durable graph, tool router loop, interceptor, policy, RAG, sandbox, MCP
+contracts/      tool registry and strict Pydantic contracts
+policies/       tool_policy.json (versioned policy-as-code)
+console/        Operator Console (HTML + ES module + CSS, no build, no CDN)
+workers/        Redis Streams durable worker
+evals/          red team, retrieval bench, trajectory eval, SLM benchmark, baselines
+scripts/        leak-free SLM dataset generator
+migrations/     Alembic (PostgreSQL)
+docs/adr/       architecture decision records
 ```
 
 ## Known limits
 
-- Scores and advice come from a language model. Treat them as a starting point, not as legal or financial advice.
+- Scores and advice come from a language model. Treat them as a starting point, not legal or financial advice.
 - Cofounder matching runs on sample profiles, not real people.
-- Login is optional on the live chat, so don't expose it to the internet as it is.
+- Live SLM numbers are not published yet, and the 2048-token training budget has only been verified with the Qwen2.5 tokenizer.
 
 MIT licence.
