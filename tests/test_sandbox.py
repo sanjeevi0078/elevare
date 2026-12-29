@@ -293,3 +293,47 @@ def test_docker_socket_is_only_mounted_by_dev_only_profile():
     assert not any("docker.sock" in str(v) for v in services["worker"].get("volumes", []))
     dockerfile = (root / "Dockerfile").read_text().strip().splitlines()
     assert dockerfile[-1].startswith("FROM runtime AS production")  # default target has no docker CLI
+
+
+def test_guest_memory_watchdog_ignores_parent_high_water_mark(tmp_path):
+    """Linux keeps ru_maxrss across fork()+execve(): a guest spawned by a large parent must not
+    report the parent's peak RSS and trip its own watchdog (regression for CI on ubuntu)."""
+    import sys
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[1]
+    script = tmp_path / "big_parent.py"
+    script.write_text(
+        "import sys, json\n"
+        f"sys.path.insert(0, {str(repo)!r})\n"
+        "blob = bytearray(600 * 1024 * 1024)\n"
+        "for i in range(0, len(blob), 4096):\n"
+        "    blob[i] = 1  # touch every page so the parent's RSS really is ~600 MB\n"
+        "from services.sandbox.runner import SandboxJob, SandboxLimits\n"
+        "from services.sandbox.local_backend import LocalSubprocessBackend\n"
+        "res = LocalSubprocessBackend().execute(SandboxJob(job='unit_economics', payload={'arpu_monthly': 50, "
+        "'gross_margin_pct': 70, 'monthly_churn_pct': 3}), SandboxLimits(memory_mb=256))\n"
+        "print(json.dumps({'ok': res.ok, 'code': res.error_code, 'rss': res.peak_rss_mb}))\n"
+    )
+    out = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr[-2000:]
+    res = json.loads(out.stdout.strip().splitlines()[-1])
+    assert res["ok"] is True and res["code"] is None, res
+    assert res["rss"] < 256, res
+
+
+def test_vmhwm_parser():
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "guest_entrypoint", Path(__file__).resolve().parents[1] / "sandbox" / "guest_entrypoint.py")
+    src = spec.origin
+    ns: dict = {}
+    code = open(src).read()
+    start = code.index("def _parse_vmhwm_mb")
+    end = code.index("def _peak_rss_mb")
+    exec(code[start:end], ns)  # noqa: S102 - pure function under test, no side effects
+    parse = ns["_parse_vmhwm_mb"]
+    assert parse("Name:\tpython\nVmPeak:\t 900000 kB\nVmHWM:\t   51200 kB\nVmRSS:\t 40000 kB\n") == 50.0
+    assert parse("Name:\tpython\n") is None

@@ -57,7 +57,40 @@ class SandboxPolicyViolation(PermissionError):
 # =============================================================================
 
 
+# Linux keeps ru_maxrss across fork()+execve(), so a guest spawned by a large parent (e.g. a
+# 550 MB pytest or API worker) would report the PARENT's high-water mark and trip its own memory
+# watchdog at start-up. VmHWM in /proc/self/status belongs to this process's address space, which
+# execve() creates fresh. The file is opened once BEFORE the audit-hook hardening is installed and
+# then re-read with os.pread (reading an already-open fd raises no `open` audit event).
+_STATUS_FD = None
+
+
+def _open_rss_probe() -> None:
+    global _STATUS_FD
+    if sys.platform.startswith("linux") and _STATUS_FD is None:
+        try:
+            _STATUS_FD = os.open("/proc/self/status", os.O_RDONLY)
+        except OSError:
+            _STATUS_FD = None
+
+
+def _parse_vmhwm_mb(status_text: str):
+    for line in status_text.splitlines():
+        if line.startswith("VmHWM:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return round(int(parts[1]) / 1024, 1)  # kB -> MB
+    return None
+
+
 def _peak_rss_mb() -> float:
+    if _STATUS_FD is not None:
+        try:
+            mb = _parse_vmhwm_mb(os.pread(_STATUS_FD, 8192, 0).decode("ascii", "replace"))
+            if mb is not None:
+                return mb
+        except OSError:
+            pass
     if _resource is None:
         return 0.0
     try:
@@ -490,6 +523,7 @@ def main() -> int:
         return 2
 
     scratch = os.getcwd()
+    _open_rss_probe()
     if limits.get("memory_mb"):
         _apply_memory_limit(int(limits["memory_mb"]))
     for mod in PREIMPORTS.get(job, ()):
