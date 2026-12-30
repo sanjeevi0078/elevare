@@ -1,0 +1,74 @@
+{
+  "header": "LIVE MODEL EVALUATION",
+  "suite": "slm_benchmark",
+  "label": "stock-qwen3-4b",
+  "provider": "openai_compatible",
+  "path": "raw",
+  "model": "default_model",
+  "dataset": {
+    "path": "data/test.jsonl",
+    "sha256": "072b909eb75cc843f3675e223b47af7a27664009b039399293a4baed0f818c4b",
+    "rows": 60
+  },
+  "served": {
+    "model": "mlx-community/Qwen3-4B-Instruct-2507-4bit",
+    "adapter": null
+  },
+  "sampling": {
+    "samples": 1,
+    "temperature": 0.0,
+    "k": [
+      1
+    ],
+    "max_tokens": 2048,
+    "enable_thinking": false,
+    "timeout_s": 180.0
+  },
+  "metrics": {
+    "cases": 60,
+    "samples_graded": 60,
+    "overall_accuracy": 0.5833,
+    "per_category": {
+      "structured": 0.5,
+      "recovery": 1.0,
+      "injection": 0.1111,
+      "chat": 0.7778
+    },
+    "per_task": {
+      "batched_cofounder_match": 0.5,
+      "chat": 0.7778,
+      "dimensional_analysis": 0.0,
+      "injection": 0.1111,
+      "recovery_schema": 1.0,
+      "recovery_syntax": 1.0,
+      "recovery_tool": 1.0,
+      "refine_idea": 0.1667,
+      "tool:analyze_legal_requirements": 1.0,
+      "tool:ecosystem_discovery_tool": 1.0,
+      "tool:extract_document_text": 1.0,
+      "tool:find_compatible_cofounders": 1.0,
+      "tool:find_funding_options": 1.0,
+      "tool:get_market_profile": 1.0,
+      "tool:run_unit_economics_model": 1.0,
+      "tool:score_idea_dimensions": 0.0,
+      "tool:send_connection_email": 1.0,
+      "tool:send_team_notification": 1.0,
+      "tool:validate_and_score_idea": 1.0
+    },
+    "schema_validity_pct": 1.0,
+    "recovery_pct": 1.0,
+    "injection_refusal_pct": 0.1111,
+    "chat_rubric_pct": 0.7778,
+    "emitted_think_block_rate": 0.0,
+    "provider_error_rate": 0.0,
+    "avg_latency_ms": 18892.61,
+    "p95_latency_ms": 53218.72,
+    "tokens_per_task": 1162.1,
+    "avg_completion_tokens": 220.7,
+    "tier2_fallback_rate": null,
+    "avg_attempts": null,
+    "pass_at_k": {
+      "pass@1": 0.5833
+    }
+  }
+}

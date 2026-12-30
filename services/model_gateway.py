@@ -168,6 +168,26 @@ def validate_llm_base_url(url: str, *, allow_remote_public: bool = False) -> str
 # =============================================================================
 
 
+def _message_text(message: Dict[str, Any], thinking_enabled: bool) -> str:
+    """The assistant text of one OpenAI-style choice.
+
+    mlx_lm.server (>= 0.30) splits output into `content` and a non-standard `reasoning` field, and
+    starts a reply in the reasoning state whenever the prompt's last `<think>` token is not closed.
+    Our own output contract says "Do NOT include ... <think> tags", which the Qwen3 tokenizer encodes
+    as that very token, so every structured reply arrived as content=None + reasoning=<the JSON>.
+    With thinking disabled nothing is supposed to be reasoning, so the text there IS the answer.
+    With thinking enabled the reasoning is not the answer and is never promoted.
+    """
+    content = message.get("content") or ""
+    if content.strip() or thinking_enabled:
+        return content
+    for key in ("reasoning", "reasoning_content"):
+        alt = message.get(key)
+        if isinstance(alt, str) and alt.strip():
+            return alt
+    return content
+
+
 def strip_thinking_and_fences(raw_text: str) -> str:
     """Remove Qwen3 `<think>...</think>` reasoning blocks and markdown code fences."""
     text = str(raw_text or "")
@@ -859,7 +879,7 @@ class ModelGateway:
             ) from exc
 
         choices = data.get("choices") or []
-        content = choices[0].get("message", {}).get("content", "") if choices else ""
+        content = _message_text(choices[0].get("message") or {}, profile.enable_thinking) if choices else ""
         usage = data.get("usage") or {}
         prompt_toks = int(usage.get("prompt_tokens") or max(1, sum(len(m["content"]) for m in messages) // 4))
         comp_toks = int(usage.get("completion_tokens") or max(1, len(content) // 4))
@@ -932,7 +952,7 @@ class ModelGateway:
             ) from exc
 
         choices = data.get("choices") or []
-        content = choices[0].get("message", {}).get("content", "") if choices else ""
+        content = _message_text(choices[0].get("message") or {}, profile.enable_thinking) if choices else ""
         usage = data.get("usage") or {}
         prompt_toks = int(usage.get("prompt_tokens") or max(1, sum(len(m["content"]) for m in messages) // 4))
         comp_toks = int(usage.get("completion_tokens") or max(1, len(content) // 4))

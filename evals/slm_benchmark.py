@@ -219,7 +219,37 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--judge-base-url", default=None)
     p.add_argument("--judge-model", default=None)
     p.add_argument("--json", action="store_true", help="print the summary JSON")
+    p.add_argument("--timeout", type=float, default=180.0,
+                   help="per-request read timeout in seconds; a timeout is a FAILED case (recorded in the summary)")
+    p.add_argument("--served-model", default=None,
+                   help="what the server actually runs (provenance only), e.g. the HF base id when --model is "
+                        "mlx_lm.server's 'default_model' alias")
+    p.add_argument("--adapter-path", type=Path, default=None,
+                   help="adapter dir the server was started with (provenance only: its sha256 is recorded)")
     return p
+
+
+def _served_provenance(args) -> Dict[str, Any]:
+    out: Dict[str, Any] = {"model": args.served_model or args.model, "adapter": None}
+    served_dir = Path(args.served_model).expanduser() if args.served_model else None
+    if served_dir and served_dir.is_dir():
+        # A merged checkpoint: record exactly which weights were served and how they were quantized,
+        # including the per-matrix error audit that justifies 8-bit for the adapted layers.
+        out["model"] = served_dir.name
+        out["weights_sha256"] = {p.name: sha256_file(p) for p in sorted(served_dir.glob("model*.safetensors"))}
+        prov = served_dir / "quantization_provenance.json"
+        out["quantization"] = json.loads(prov.read_text()) if prov.exists() else None
+    if args.adapter_path:
+        weights = Path(args.adapter_path).expanduser() / "adapters.safetensors"
+        cfg = Path(args.adapter_path).expanduser() / "adapter_config.json"
+        out["adapter"] = {
+            "name": Path(args.adapter_path).name,
+            "sha256": sha256_file(weights) if weights.exists() else None,
+            "config": {k: v for k, v in json.loads(cfg.read_text()).items()
+                       if k in ("model", "fine_tune_type", "num_layers", "lora_parameters", "iters", "learning_rate",
+                                "max_seq_length", "mask_prompt")} if cfg.exists() else None,
+        }
+    return out
 
 
 def _write(summary: Dict[str, Any], records: List[Dict[str, Any]], out: Path) -> None:
@@ -284,14 +314,17 @@ async def _amain(args) -> int:
     provider = OpenAICompatibleProvider(base_url=args.base_url, model=args.model, path=args.path,
                                         temperature=temperature, max_tokens=args.max_tokens,
                                         enable_thinking=args.enable_thinking,
-                                        allow_remote_public=args.allow_remote_public)
+                                        allow_remote_public=args.allow_remote_public,
+                                        timeout_s=args.timeout)
     records = await run_provider(provider, dataset, samples=args.samples, concurrency=args.concurrency)
     label = args.label or f"{args.model.split('/')[-1]}-{args.path}"
     summary = {
         "header": "LIVE MODEL EVALUATION", "suite": "slm_benchmark", "label": label, "provider": args.provider,
         "path": args.path, "model": args.model, "dataset": dataset_info,
+        "served": _served_provenance(args),
         "sampling": {"samples": args.samples, "temperature": temperature, "k": ks,
-                     "max_tokens": args.max_tokens, "enable_thinking": args.enable_thinking},
+                     "max_tokens": args.max_tokens, "enable_thinking": args.enable_thinking,
+                     "timeout_s": args.timeout},
         "metrics": aggregate(records, ks, gateway_path=args.path == "gateway"),
     }
     if args.use_local_judge:

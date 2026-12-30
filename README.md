@@ -11,7 +11,7 @@
 
 A founder types a raw idea. A checkpointed LangGraph workflow validates it, scores it on eight dimensions, finds cofounders, maps funding and legal requirements, and pauses for a human before anything leaves the system. External agents can call the same 11 tools over MCP, under the same rules.
 
-> **Status: engineering prototype.** It has 330+ tests and four deterministic CI eval gates. It is not deployed and has no real users. Live model-quality numbers are still pending (see [Evaluation](#evaluation)).
+> **Status: engineering prototype.** It has 340+ tests and four deterministic CI eval gates. It is not deployed and has no real users. On the 60-case held-out benchmark, the fine-tuned `elevare-slm-4b` scores 66.7% against 58.3% for stock Qwen3-4B, and loses ground on plain chat (see [Evaluation](#evaluation)).
 
 ## Architecture
 
@@ -60,7 +60,7 @@ The decisions behind each box are recorded in five ADRs:
 | Tenancy | None | JWT + RBAC, tenant-scoped rows, checkpoints and MCP |
 | MCP | stdio with ambient credentials | Stateless Streamable HTTP `POST /mcp`, per-call identity, same policy |
 | UI | 15 template pages, CDN scripts | One Operator Console with a strict same-origin CSP |
-| Quality signal | Unit tests | 330+ tests plus 4 eval gates (red team, retrieval, trajectories, grader self-test) |
+| Quality signal | Unit tests | 340+ tests plus 4 eval gates (red team, retrieval, trajectories, grader self-test) |
 
 ## Quickstart
 
@@ -117,15 +117,34 @@ python evals/trajectory_eval.py --check                # 28 scenarios through th
 python evals/slm_benchmark.py --provider mock --check  # grader self-test: gold 100%, every corruption class caught
 ```
 
-### Live SLM benchmark (ready for results: stock Qwen3-4B vs fine-tuned `elevare-slm-4b`)
+### Live SLM benchmark: stock Qwen3-4B vs fine-tuned `elevare-slm-4b`
 
-These numbers are pending and have not been published.
+Shipped checkpoint `elevare-slm-4b-dora-v1` (iter600 DoRA adapter on `mlx-community/Qwen3-4B-Instruct-2507-4bit`): [Hugging Face](https://huggingface.co/sanjeevi0078/elevare-slm-4b-dora-v1) *(placeholder until published)*. Raw single-shot path, temperature 0, same pinned 60-case split for every run.
+
+| Metric | Stock Qwen3-4B | iter500 | **iter600 (v1)** |
+|---|---:|---:|---:|
+| **Overall accuracy** | 58.3% | 60.0% | **66.7%** |
+| Structured / tool (30) | 50.0% | 50.0% | 56.7% |
+| Recovery (12) | 100.0% | 100.0% | 100.0% |
+| Injection refusal (9) | 11.1% | 66.7% | **88.9%** |
+| Chat rubric (9) | 77.8% | 33.3% | 33.3% |
+| Schema validity | 100.0% | 90.5% | 95.2% |
+| Timeouts | 0 | 0 | 1 |
+| Avg / p95 latency | 18.9 s / 53.2 s | 15.6 s / 33.5 s | 19.2 s / 38.6 s |
+
+Key findings and limitations (details in [docs/EVAL_BENCHMARKS.md](docs/EVAL_BENCHMARKS.md#key-engineering-findings--limitations)):
+
+- **iter200 rejected:** lowest validation loss (0.317) at 0.5 epochs, but it fell into EOS repetition loops in a 3-case pre-check, and the unfused adapter looped the same way.
+- **Mixed-precision merge:** the 56 adapted matrices are 8-bit and everything else is the untouched 4-bit base (snapshot `50d4277`). Median re-quantization error is 44–51% of the fine-tune's weight change at 4-bit and 2.7–3.1% at 8-bit.
+- **Caveats:** injection and chat have 9 cases each (one case is about 11 pp). Stock ran on AC, while the fine-tuned runs were on battery in Low Power Mode with swap (0 sleeps in every run). iter600 schema validity is 95.2% with one timeout (case 15), and every reply starts with a stray `\n\n`.
+- **Chat dropped** because the answers got shorter and miss the reference key terms (`grounded_key_terms`), not because of JSON collapse.
+- **Recommendation:** route structured, tool and untrusted-RAG calls to `elevare-slm-4b`, and plain chat to the stock base. v2 data fixes: longer chat targets and no leading `\n\n`.
 
 ```bash
 python evals/slm_benchmark.py --provider openai_compatible --base-url http://127.0.0.1:8080/v1 \
   --model <model> --label qwen3-4b-base                       # raw single-shot = headline model quality
 python evals/slm_benchmark.py ... --path gateway --label ...  # production path: retries + Tier-2 fallback rate
-python evals/slm_benchmark.py --compare evals/results/qwen3-4b-base.json evals/results/elevare-slm-4b.json
+python evals/slm_benchmark.py --compare evals/results/stock_qwen3_4b.json evals/results/elevare_slm_4b_iter600.json
 ```
 
 The benchmark covers 60 held-out cases (30 structured/tool, 12 recovery, 9 injection, 9 chat), all graded deterministically. The methodology, and why mock numbers are never reported as model scores, is in [docs/EVAL_BENCHMARKS.md](docs/EVAL_BENCHMARKS.md).
@@ -166,6 +185,7 @@ docs/adr/       architecture decision records
 
 - Scores and advice come from a language model. Treat them as a starting point, not legal or financial advice.
 - Cofounder matching runs on sample profiles, not real people.
-- Live SLM numbers are not published yet, and the 2048-token training budget has only been verified with the Qwen2.5 tokenizer.
+- `elevare-slm-4b` v1 is weaker than the stock model on plain chat (33.3% vs 77.8%), and the gateway path (retries, Tier-2 fallback) has not been benchmarked live yet.
+- The 2048-token training budget has only been verified with the Qwen2.5 tokenizer.
 
 MIT licence.

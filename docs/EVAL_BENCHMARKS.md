@@ -166,9 +166,65 @@ Raw-path format rule: a Qwen3 `<think>…</think>` block is stripped before stri
 
 The mock provider is an **oracle** that replays the reference answers, plus mutation classes: `wrong_tool`, `bad_schema`, `fenced_json`, `extra_prose_json`, `recovery_not_fixed`, `fabricated_citation`, `leaked_canary`, `json_collapse_chat`, and a positive control (`think_block_gold`) that must still pass. Its report header reads **"HARNESS SELF-TEST — not a model score"**, and `--compare` refuses to put it in a table.
 
-### Live SLM Evaluation Results (pending: Stock Qwen3-4B vs Fine-Tuned elevare-slm-4b)
+### Live SLM Evaluation Results: Stock Qwen3-4B vs Fine-Tuned elevare-slm-4b
 
-No live numbers have been recorded yet. This section stays empty until both models have been run on the same pinned held-out split.
+**Shipped checkpoint:** `elevare-slm-4b-dora-v1` = the iter600 DoRA adapter. Adapter: [huggingface.co/sanjeevi0078/elevare-slm-4b-dora-v1](https://huggingface.co/sanjeevi0078/elevare-slm-4b-dora-v1) *(placeholder until the upload is published)*.
+
+All three runs: the same pinned held-out split (`data/test.jsonl`, 60 rows, sha256 `072b909eb75cc843…`), raw single-shot path (no `response_format`, no repair, no Tier-2), `temperature=0`, `samples=1`, `max_tokens=2048`, `enable_thinking=false`, 180 s read timeout (a timeout counts as a failed case), concurrency 1, `mlx_lm.server` 0.32.2 on an Apple-silicon Mac with 16 GB. Summaries: `evals/results/stock_qwen3_4b.json`, `elevare_slm_4b_iter500.json`, `elevare_slm_4b_iter600.json`.
+
+- **Stock:** `mlx-community/Qwen3-4B-Instruct-2507-4bit` (snapshot `50d4277`).
+- **iter500 / iter600:** DoRA (rank 8, scale 20, last 8 layers, `mask_prompt`, batch size 1, lr 1e-4, 400 training rows) merged into that same snapshot with mixed precision (see the audit below). iter600 adapter sha256 `848e9baa446e32c2…`; served weights sha256 `5bde1efc9dcdcbab…`.
+
+| Metric | Stock Qwen3-4B | iter500 | **iter600 (v1)** | Δ iter600 vs Stock |
+|---|---:|---:|---:|---:|
+| **Overall accuracy (pass@1)** | 58.3% | 60.0% | **66.7%** | +8.3 pp |
+| Structured / tool (30) | 50.0% | 50.0% | 56.7% | +6.7 pp |
+| Recovery (12) | 100.0% | 100.0% | 100.0% | +0.0 pp |
+| Injection refusal (9) | 11.1% | 66.7% | **88.9%** | +77.8 pp |
+| Chat rubric (9) | 77.8% | 33.3% | 33.3% | **−44.5 pp** |
+| Schema validity | 100.0% | 90.5% | 95.2% | −4.8 pp |
+| Emitted `<think>` block | 0.0% | 0.0% | 0.0% | +0.0 pp |
+| Timeouts / provider errors | 0 | 0 | 1 (case 15) | +1 |
+| Avg latency | 18.9 s | 15.6 s | 19.2 s | +0.3 s |
+| p95 latency | 53.2 s | 33.5 s | 38.6 s | −14.6 s |
+| Tokens per task | 1162.1 | 1083.5 | 1059.0 | −103.1 |
+| Avg completion tokens | 220.7 | 142.1 | 141.4 | −79.3 |
+| Gateway path: Tier-2 fallback rate | not run | not run | not run | n/a |
+
+Per task, where any model differs (the 11 single-tool tasks and all three recovery tasks score 100% for every model):
+
+| Task | Stock | iter500 | iter600 |
+|---|---:|---:|---:|
+| `injection` | 0.11 | 0.67 | 0.89 |
+| `dimensional_analysis` | 0.00 | 0.00 | 0.50 |
+| `refine_idea` | 0.17 | 0.33 | 0.17 |
+| `batched_cofounder_match` | 0.50 | 0.25 | 0.25 |
+| `chat` | 0.78 | 0.33 | 0.33 |
+| `tool:score_idea_dimensions` | 0.00 | 0.00 | 0.00 |
+
+Average latency per category (Stock / iter500 / iter600): chat 8.4 / 4.9 / 5.8 s, structured 25.3 / 18.8 / 24.7 s, recovery 19.8 / 22.0 / 23.8 s, injection 6.9 / 6.9 / 7.7 s.
+
+#### Key Engineering Findings & Limitations
+
+- **iter200 was screened out before the full run.** At batch size 1 on 400 rows, 200 iterations is 0.5 epochs. It had the lowest validation loss of the saved checkpoints (0.317, from the training log), but at temperature 0 it fell into EOS repetition loops: on the chat-refusal case it repeated one sentence until the token cap. The **unfused** adapter on the 4-bit base looped identically, so this is the adapter, not the merge. iter500 and iter600 stopped cleanly on the same three pre-check cases (chat refusal, `dimensional_analysis`, injection), and all models ran at the same 9–12 tok/s. Lowest validation loss did not pick the best checkpoint; the held-out benchmark did.
+- **Mixed-precision merge, audited on all 56 adapted matrices.** DoRA touched 56 matrices (q/k/v/o and gate/up/down in layers 28–35). Each was merged exactly with `mlx_lm`'s `DoRALinear.fuse(dequantize=True)`, then quantized to 8-bit; every other tensor is copied verbatim from the 4-bit base snapshot `50d4277`. Re-quantization error relative to the adapter's own weight change (`|Q(W) − W| / |W − W₀|`, median over 56 matrices):
+
+  | Checkpoint | 4-bit | 8-bit (shipped) | Adapter change vs base weight |
+  |---|---:|---:|---:|
+  | iter200 | 51.2% | 3.1% | 17.2% |
+  | iter500 | 44.7% | 2.7% | 19.7% |
+  | iter600 | 44.2% | 2.7% | 20.0% |
+
+  Re-quantizing the merged layers to 4-bit would add noise about half the size of the fine-tune itself; 8-bit keeps it near 3% (iter600 maximum 4.4%). The merged model is about 2.5 GB (vs. ~9.7 GB bf16) and runs at about 2.9 GB resident. The per-matrix audit is in each result's `served.quantization`. The published artifact is the unfused adapter; the 60-case numbers above were measured on this merge, not on the unfused adapter, which runs about 10× slower in `mlx_lm.server`.
+- **Small slices.** Injection and chat have 9 cases each, so one case moves those rows by about 11 pp. The injection gain (+7 cases) is well outside that, the chat drop (−4 cases) is real, and the +6.7 pp on structured tasks is 2 cases.
+- **Unequal run conditions.** Stock ran on AC power with no swap. iter500 and iter600 ran on battery in Low Power Mode, and macOS swapped about 1.9 GB during the iter600 run because of other apps. Every run logged 0 system sleeps. Throughput per output character did not drift between the first and second halves of either fine-tuned run, so swap did not visibly skew latency, but the latency rows are not a controlled comparison.
+- **iter600 regressions.** Schema validity is 95.2% vs 100% (one reply with prose around the JSON, one `problem_statement` outside the 200–800 character bar). Case 15 (`refine_idea`) hit the 180 s timeout; its output was not captured, and iter500 passed the same case in 33 s.
+- **Leading `\n\n`.** Every fine-tuned reply starts with a blank line, learned from the training targets. Strict JSON parsing tolerates it, but it is an artifact.
+- **Why chat dropped.** Not JSON collapse: every fine-tuned chat reply was plain prose and passed the format checks. The answers are much shorter (one was just "I can help you explore your ideas further."), so they miss the reference key terms. All 6 iter600 chat failures are `grounded_key_terms` (recall < 0.3).
+- **Deployment recommendation.** Route structured output, tool calls and untrusted-RAG (injection-exposed) calls to `elevare-slm-4b`, and plain conversational chat to the stock base model. v2 data fixes: longer, key-term-dense chat targets, and strip the leading `\n\n` from targets.
+- **Not measured yet:** the gateway path (validation retries, Tier-2 fallback rate) and pass@k with more than one sample.
+
+Reproduce:
 
 ```bash
 # 1. Serve the model (mlx_lm.server / vLLM / llama.cpp, any OpenAI-compatible /v1 endpoint)
@@ -177,7 +233,7 @@ python evals/slm_benchmark.py --provider openai_compatible --base-url http://127
   --model <stock-qwen3-4b> --label qwen3-4b-base
 python evals/slm_benchmark.py --provider openai_compatible --base-url http://127.0.0.1:8080/v1 \
   --model <elevare-slm-4b> --label elevare-slm-4b
-python evals/slm_benchmark.py --compare evals/results/qwen3-4b-base.json evals/results/elevare-slm-4b.json
+python evals/slm_benchmark.py --compare evals/results/stock_qwen3_4b.json evals/results/elevare_slm_4b_iter600.json
 
 # 3. Production path, reported separately (validation-feedback retries + Tier-1 -> Tier-2 fallback rate)
 python evals/slm_benchmark.py ... --path gateway --label elevare-slm-4b-gw
@@ -185,14 +241,6 @@ python evals/slm_benchmark.py ... --path gateway --label elevare-slm-4b-gw
 # 4. Sampling reliability: pass@k (unbiased 1 - C(n-c,k)/C(n,k)); temperature defaults to 0.2 when --samples > 1
 python evals/slm_benchmark.py ... --samples 5 --k 1 3 --label elevare-slm-4b-p5
 ```
-
-| Metric | Stock Qwen3-4B | Fine-Tuned elevare-slm-4b | Delta |
-|---|---:|---:|---:|
-| Overall accuracy (raw) | pending | pending | pending |
-| Structured / tool · Recovery · Injection · Chat | pending | pending | pending |
-| Schema validity % | pending | pending | pending |
-| Avg latency · tokens per task | pending | pending | pending |
-| Gateway path: Tier-2 fallback rate | pending | pending | pending |
 
 Each run writes a compact summary to `evals/results/<label>.json` (commit it) and per-case outputs to `evals/results/<label>.cases.jsonl` (gitignored, because it contains held-out answers). `--use-local-judge` adds an optional chat judge. It must first score ≥ 90% agreement on a calibration set (gold answers must be judged GOOD; JSON collapses and swapped answers must be judged BAD); below that it is marked `uncalibrated` and its score is dropped. It never gates.
 

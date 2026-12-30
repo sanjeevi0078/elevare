@@ -158,6 +158,9 @@ class OpenAICompatibleProvider:
             TIER1_ENABLE_THINKING=enable_thinking, ALLOW_REMOTE_PUBLIC_LLM=allow_remote_public,
             SEND_RESPONSE_FORMAT=False,  # true model quality: no constrained decoding on either path
             CUSTOM_SLM_ADAPTER=None,  # --model names exactly what is benchmarked (no .env adapter override)
+            # A benchmark must ATTEMPT every case. The production breaker (5 consecutive failures -> OPEN)
+            # turned a few slow-case timeouts into dozens of never-sent "failures". Keep it effectively off.
+            LLM_CIRCUIT_BREAKER_THRESHOLD=50, LLM_CIRCUIT_BREAKER_COOLDOWN_SECONDS=0.001,
         )
         if api_key:
             overrides["LLM_API_KEY"] = api_key
