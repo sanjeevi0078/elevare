@@ -135,7 +135,7 @@ python evals/slm_benchmark.py --provider mock --check  # grader self-test: gold 
 
 ### Live SLM benchmark: stock Qwen3-4B vs fine-tuned `elevare-slm-4b`
 
-Shipped checkpoint `elevare-slm-4b-dora-v1` (iter600 DoRA adapter on `mlx-community/Qwen3-4B-Instruct-2507-4bit`): [Hugging Face](https://huggingface.co/sanjeevi0078/elevare-slm-4b-dora-v1) *(placeholder until published)*. Raw single-shot path, temperature 0, same pinned 60-case split for every run.
+Shipped checkpoint `elevare-slm-4b-dora-v1` (iter600 DoRA adapter on `mlx-community/Qwen3-4B-Instruct-2507-4bit`): [Hugging Face](https://huggingface.co/Sanju0078/elevare-slm-4b-dora-v1). Raw single-shot path, temperature 0, same pinned 60-case split for every run.
 
 | Metric | Stock Qwen3-4B | iter500 | **iter600 (v1)** |
 |---|---:|---:|---:|

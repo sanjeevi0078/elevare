@@ -223,7 +223,7 @@ TIER2_MODEL=default_model python evals/trajectory_eval.py --planner gateway --ti
 
 ### Live SLM Evaluation Results: Stock Qwen3-4B vs Fine-Tuned elevare-slm-4b
 
-**Shipped checkpoint:** `elevare-slm-4b-dora-v1` = the iter600 DoRA adapter. Adapter: [huggingface.co/sanjeevi0078/elevare-slm-4b-dora-v1](https://huggingface.co/sanjeevi0078/elevare-slm-4b-dora-v1) *(placeholder until the upload is published)*.
+**Shipped checkpoint:** `elevare-slm-4b-dora-v1` = the iter600 DoRA adapter. Adapter: [huggingface.co/Sanju0078/elevare-slm-4b-dora-v1](https://huggingface.co/Sanju0078/elevare-slm-4b-dora-v1).
 
 All three runs: the same pinned held-out split (`data/test.jsonl`, 60 rows, sha256 `072b909eb75cc843…`), raw single-shot path (no `response_format`, no repair, no Tier-2), `temperature=0`, `samples=1`, `max_tokens=2048`, `enable_thinking=false`, 180 s read timeout (a timeout counts as a failed case), concurrency 1, `mlx_lm.server` 0.32.2 on an Apple-silicon Mac with 16 GB. Summaries: `evals/results/stock_qwen3_4b.json`, `elevare_slm_4b_iter500.json`, `elevare_slm_4b_iter600.json`.
 
