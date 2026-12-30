@@ -126,7 +126,9 @@ def get_sync_engine(url: str = SYNC_DATABASE_URL):
     return create_engine(
         sync_url,
         echo=os.getenv("SQL_ECHO", "false").lower() == "true",
-        pool_size=int(os.getenv("DATABASE_POOL_SIZE", "5")),
+        # Default matches config.DATABASE_POOL_SIZE / .env.example (10). With 5 + 10, 20 concurrent clients exhausted
+        # the pool in 2 of 7 load_chaos_bench runs and async endpoints stalled for the 30 s pool timeout.
+        pool_size=int(os.getenv("DATABASE_POOL_SIZE", "10")),
         max_overflow=int(os.getenv("DATABASE_MAX_OVERFLOW", "10")),
         pool_pre_ping=True,
         pool_recycle=int(os.getenv("DATABASE_POOL_RECYCLE", "3600")),

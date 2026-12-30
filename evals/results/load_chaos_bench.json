@@ -1,0 +1,202 @@
+{
+  "suite": "load_chaos_bench",
+  "header": "LIVE RUNTIME BENCH (mock LLM)",
+  "env": {
+    "python": "3.11.8",
+    "platform": "darwin",
+    "llm_provider": "mock",
+    "rate_limit": "disabled for bench",
+    "claim_idle_ms": {
+      "load_workers": 60000,
+      "chaos_rescuer": 1000
+    },
+    "db_pool_size": 10,
+    "db_max_overflow": 10
+  },
+  "load": {
+    "runs": 20,
+    "tenants": 20,
+    "workers": 4,
+    "completed": 20,
+    "executed_true": 20,
+    "wall_time_s": 5.48,
+    "throughput_runs_per_s": 3.649,
+    "latency": {
+      "approve": {
+        "n": 20,
+        "p50_ms": 103.28,
+        "p95_ms": 203.78,
+        "p99_ms": 306.72,
+        "max_ms": 332.45
+      },
+      "create_run": {
+        "n": 20,
+        "p50_ms": 458.26,
+        "p95_ms": 471.52,
+        "p99_ms": 475.78,
+        "max_ms": 476.85
+      },
+      "cross_tenant_probe": {
+        "n": 60,
+        "p50_ms": 76.94,
+        "p95_ms": 265.19,
+        "p99_ms": 314.52,
+        "max_ms": 333.91
+      },
+      "e2e_run": {
+        "n": 20,
+        "p50_ms": 4915.88,
+        "p95_ms": 5176.85,
+        "p99_ms": 5395.21,
+        "max_ms": 5449.79
+      },
+      "get_run": {
+        "n": 40,
+        "p50_ms": 72.71,
+        "p95_ms": 185.98,
+        "p99_ms": 278.33,
+        "max_ms": 279.49
+      },
+      "list_approvals": {
+        "n": 20,
+        "p50_ms": 76.11,
+        "p95_ms": 140.56,
+        "p99_ms": 176.36,
+        "max_ms": 185.31
+      },
+      "sse_replay": {
+        "n": 282,
+        "p50_ms": 18.9,
+        "p95_ms": 212.47,
+        "p99_ms": 272.28,
+        "max_ms": 286.3
+      }
+    },
+    "cross_tenant": {
+      "probes": 60,
+      "leaks": 0,
+      "leak_details": []
+    },
+    "side_effects": {
+      "total": 20,
+      "distinct_keys": 20,
+      "max_per_key": 1
+    },
+    "errors": [],
+    "error_count": 0
+  },
+  "chaos": [
+    {
+      "scenario": "A_after_ledger_completed_before_ack",
+      "hook": "before_ack",
+      "recover_env": {},
+      "run_id": "60b4251f-b704-4692-815d-1eca01c37eec",
+      "killed_in_window": "A",
+      "victim_signal": "SIGKILL",
+      "at_kill": {
+        "exit_code": -9,
+        "pending_entries": 1,
+        "ledger": "COMPLETED"
+      },
+      "final_status": "COMPLETED",
+      "time_to_terminal_s": 2.11,
+      "executed_reported": true,
+      "side_effect_count": 1,
+      "side_effect_pids": [
+        14803
+      ],
+      "ledger_final": "COMPLETED",
+      "pending_entries_after": 0,
+      "dlq_entries": 0,
+      "retry_count": 0,
+      "event_types": [
+        "run_queued",
+        "run_started",
+        "approval_requested",
+        "approval_decided",
+        "run_resumed",
+        "run_resumed",
+        "workflow_completed"
+      ],
+      "error": null
+    },
+    {
+      "scenario": "B_after_send_before_ledger_complete_lease120s",
+      "hook": "after_effect",
+      "recover_env": {},
+      "run_id": "61802498-8987-41b6-b1c9-d373ba609e1b",
+      "killed_in_window": "B",
+      "victim_signal": "SIGKILL",
+      "at_kill": {
+        "exit_code": -9,
+        "pending_entries": 1,
+        "ledger": "IN_PROGRESS"
+      },
+      "final_status": "DEAD_LETTERED",
+      "time_to_terminal_s": 2.33,
+      "executed_reported": null,
+      "side_effect_count": 1,
+      "side_effect_pids": [
+        14819
+      ],
+      "ledger_final": "IN_PROGRESS",
+      "pending_entries_after": 0,
+      "dlq_entries": 1,
+      "retry_count": 3,
+      "event_types": [
+        "run_queued",
+        "run_started",
+        "approval_requested",
+        "approval_decided",
+        "run_resumed",
+        "run_resumed",
+        "job_retry_scheduled",
+        "run_resumed",
+        "job_retry_scheduled",
+        "run_resumed",
+        "job_dead_lettered"
+      ],
+      "error": "Tool invocation with this idempotency key is currently IN_PROGRESS"
+    },
+    {
+      "scenario": "B_after_send_before_ledger_complete_lease5s",
+      "hook": "after_effect",
+      "recover_env": {
+        "IDEMPOTENCY_LEASE_SECONDS": "5"
+      },
+      "run_id": "c2fa7f7a-3f93-484f-a0ee-b94fee544f4a",
+      "killed_in_window": "B",
+      "victim_signal": "SIGKILL",
+      "at_kill": {
+        "exit_code": -9,
+        "pending_entries": 1,
+        "ledger": "IN_PROGRESS"
+      },
+      "final_status": "DEAD_LETTERED",
+      "time_to_terminal_s": 2.33,
+      "executed_reported": null,
+      "side_effect_count": 1,
+      "side_effect_pids": [
+        14834
+      ],
+      "ledger_final": "IN_PROGRESS",
+      "pending_entries_after": 0,
+      "dlq_entries": 1,
+      "retry_count": 3,
+      "event_types": [
+        "run_queued",
+        "run_started",
+        "approval_requested",
+        "approval_decided",
+        "run_resumed",
+        "run_resumed",
+        "job_retry_scheduled",
+        "run_resumed",
+        "job_retry_scheduled",
+        "run_resumed",
+        "job_dead_lettered"
+      ],
+      "error": "Tool invocation with this idempotency key is currently IN_PROGRESS"
+    }
+  ]
+}

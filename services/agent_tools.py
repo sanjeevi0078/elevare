@@ -382,6 +382,7 @@ async def ecosystem_discovery_tool(
                 user_prompt=user_prompt,
                 tier=ModelTier.TIER1,
                 tenant_id=tenant_id,
+                task_type="rag",  # untrusted retrieved text: stays on the injection-hardened SLM
             )
 
             # 3. Deterministic citation verification against the exact retrieval set

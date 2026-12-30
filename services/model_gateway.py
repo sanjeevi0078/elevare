@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Generic, List, Optional, Tuple, Type, TypeVar
+from typing import Any, Dict, Generic, List, Literal, Optional, Tuple, Type, TypeVar
 from urllib.parse import urlparse
 
 import httpx
@@ -73,6 +73,10 @@ _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*")
 _API_KEY_RE = re.compile(r"\b(?:sk-[a-zA-Z0-9_\-]{16,}|gsk_[a-zA-Z0-9_\-]{16,}|ghp_[a-zA-Z0-9]{20,}|AIza[0-9A-Za-z\-_]{25,})\b")
 
 _CAPTURE_LOCK = threading.Lock()
+
+
+TaskType = Literal["structured", "tool_routing", "rag", "chat"]
+TASK_TYPES: Tuple[str, ...] = ("structured", "tool_routing", "rag", "chat")
 
 
 class ModelTier(str, Enum):
@@ -388,6 +392,7 @@ class ModelProfile:
     max_tokens: int
     timeout_seconds: float
     enable_thinking: bool
+    task_type: str = "structured"
 
 
 @dataclass
@@ -685,6 +690,11 @@ class ModelGateway:
                     self.cfg.TIER2_BASE_URL,
                     allow_remote_public=self.cfg.ALLOW_REMOTE_PUBLIC_LLM,
                 )
+            if getattr(self.cfg, "LLM_CHAT_BASE_URL", None):
+                validate_llm_base_url(
+                    self.cfg.LLM_CHAT_BASE_URL,
+                    allow_remote_public=self.cfg.ALLOW_REMOTE_PUBLIC_LLM,
+                )
 
     def get_profile(
         self,
@@ -693,13 +703,21 @@ class ModelGateway:
         max_tokens: Optional[int] = None,
         temperature: Optional[float] = None,
         enable_thinking: Optional[bool] = None,
+        task_type: TaskType = "structured",
     ) -> ModelProfile:
+        """Tier-1 routing is task-aware: `chat` goes to LLM_CHAT_MODEL / LLM_CHAT_BASE_URL (default: Tier 1),
+        while structured, tool_routing and rag stay on Tier 1 (the fine-tuned SLM). Tier 2 is not task-routed:
+        it is the larger escalation model for every task type."""
+        if task_type not in TASK_TYPES:
+            raise ValueError(f"unknown task_type {task_type!r}; expected one of {TASK_TYPES}")
         if tier == ModelTier.TIER1:
-            base_url = self.cfg.LLM_BASE_URL
+            chat = task_type == "chat"
+            base_url = self.cfg.effective_chat_base_url if chat else self.cfg.LLM_BASE_URL
             return ModelProfile(
                 tier=ModelTier.TIER1,
-                model_id=self.cfg.effective_tier1_model,
+                model_id=self.cfg.effective_chat_model if chat else self.cfg.effective_tier1_model,
                 base_url=base_url,
+                task_type=task_type,
                 temperature=self.cfg.TIER1_TEMPERATURE if temperature is None else temperature,
                 max_tokens=self.cfg.TIER1_MAX_TOKENS if max_tokens is None else max_tokens,
                 timeout_seconds=self.cfg.TIER1_TIMEOUT_SECONDS,
@@ -714,6 +732,7 @@ class ModelGateway:
             max_tokens=self.cfg.TIER2_MAX_TOKENS if max_tokens is None else max_tokens,
             timeout_seconds=self.cfg.TIER2_TIMEOUT_SECONDS,
             enable_thinking=self.cfg.TIER2_ENABLE_THINKING if enable_thinking is None else enable_thinking,
+            task_type=task_type,
         )
 
     def _get_breaker(self, base_url: str) -> EndpointCircuitBreaker:
@@ -1034,6 +1053,7 @@ class ModelGateway:
         budget: Optional[RunBudget] = None,
         max_tokens: Optional[int] = None,
         temperature: Optional[float] = None,
+        task_type: TaskType = "structured",
     ) -> GatewayResult[T]:
         started = time.perf_counter()
         active_budget = budget or RunBudget(
@@ -1054,7 +1074,7 @@ class ModelGateway:
             else [(ModelTier.TIER2, False), (ModelTier.TIER2, False)]
         )
 
-        initial_profile = self.get_profile(tier, max_tokens=max_tokens, temperature=temperature)
+        initial_profile = self.get_profile(tier, max_tokens=max_tokens, temperature=temperature, task_type=task_type)
         total_prompt_toks = 0
         total_comp_toks = 0
         fallback_triggered = False
@@ -1073,7 +1093,7 @@ class ModelGateway:
         ) as span_state:
             for current_tier, is_escalation in plan:
                 profile = self.get_profile(
-                    current_tier, max_tokens=max_tokens, temperature=temperature
+                    current_tier, max_tokens=max_tokens, temperature=temperature, task_type=task_type
                 )
                 if is_escalation and not fallback_triggered:
                     fallback_triggered = True
@@ -1223,6 +1243,7 @@ class ModelGateway:
         budget: Optional[RunBudget] = None,
         max_tokens: Optional[int] = None,
         temperature: Optional[float] = None,
+        task_type: TaskType = "structured",
     ) -> GatewayResult[T]:
         started = time.perf_counter()
         active_budget = budget or RunBudget(
@@ -1242,7 +1263,7 @@ class ModelGateway:
             else [(ModelTier.TIER2, False), (ModelTier.TIER2, False)]
         )
 
-        initial_profile = self.get_profile(tier, max_tokens=max_tokens, temperature=temperature)
+        initial_profile = self.get_profile(tier, max_tokens=max_tokens, temperature=temperature, task_type=task_type)
         total_prompt_toks = 0
         total_comp_toks = 0
         fallback_triggered = False
@@ -1261,7 +1282,7 @@ class ModelGateway:
         ) as span_state:
             for current_tier, is_escalation in plan:
                 profile = self.get_profile(
-                    current_tier, max_tokens=max_tokens, temperature=temperature
+                    current_tier, max_tokens=max_tokens, temperature=temperature, task_type=task_type
                 )
                 if is_escalation and not fallback_triggered:
                     fallback_triggered = True
@@ -1415,12 +1436,13 @@ class ModelGateway:
         budget: Optional[RunBudget] = None,
         max_tokens: Optional[int] = None,
         temperature: Optional[float] = None,
+        task_type: TaskType = "structured",
     ) -> GatewayResult[str]:
         """Exactly ONE backend call with the caller's message list: no parsing, no retry, no
         tier escalation. Air-gap URL guard, circuit breaker, budget and OTel span still apply."""
         if budget is not None:
             budget.check_before_step()
-        profile = self.get_profile(tier, max_tokens=max_tokens, temperature=temperature)
+        profile = self.get_profile(tier, max_tokens=max_tokens, temperature=temperature, task_type=task_type)
         started = time.perf_counter()
         with llm_span(f"llm.{task_name}", tenant_id=tenant_id, tier=tier.value, model_id=profile.model_id) as state:
             raw, prompt_toks, comp_toks = await self._call_backend_async(profile, messages, schema_model)
@@ -1447,6 +1469,7 @@ class ModelGateway:
         budget: Optional[RunBudget] = None,
         max_tokens: Optional[int] = None,
         temperature: Optional[float] = None,
+        task_type: TaskType = "structured",
     ) -> Tuple[str, Dict[str, Any]]:
         started = time.perf_counter()
         active_budget = budget or RunBudget(
@@ -1454,7 +1477,7 @@ class ModelGateway:
             max_tokens=self.cfg.RUN_MAX_TOKENS,
             max_wall_time_s=self.cfg.RUN_MAX_WALL_TIME_SECONDS,
         )
-        profile = self.get_profile(tier, max_tokens=max_tokens, temperature=temperature)
+        profile = self.get_profile(tier, max_tokens=max_tokens, temperature=temperature, task_type=task_type)
         messages = [
             {"role": "system", "content": system_prompt.strip()},
             {"role": "user", "content": user_prompt.strip()},

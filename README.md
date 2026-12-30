@@ -11,7 +11,7 @@
 
 A founder types a raw idea. A checkpointed LangGraph workflow validates it, scores it on eight dimensions, finds cofounders, maps funding and legal requirements, and pauses for a human before anything leaves the system. External agents can call the same 11 tools over MCP, under the same rules.
 
-> **Status: engineering prototype.** It has 340+ tests and four deterministic CI eval gates. It is not deployed and has no real users. On the 60-case held-out benchmark, the fine-tuned `elevare-slm-4b` scores 66.7% against 58.3% for stock Qwen3-4B, and loses ground on plain chat (see [Evaluation](#evaluation)).
+> **Status: engineering prototype.** It has 380+ tests and four deterministic CI eval gates. It is not deployed and has no real users. On the 60-case held-out benchmark, the fine-tuned `elevare-slm-4b` scores 66.7% against 58.3% for stock Qwen3-4B, and loses ground on plain chat (see [Evaluation](#evaluation)).
 
 ## Architecture
 
@@ -60,7 +60,7 @@ The decisions behind each box are recorded in five ADRs:
 | Tenancy | None | JWT + RBAC, tenant-scoped rows, checkpoints and MCP |
 | MCP | stdio with ambient credentials | Stateless Streamable HTTP `POST /mcp`, per-call identity, same policy |
 | UI | 15 template pages, CDN scripts | One Operator Console with a strict same-origin CSP |
-| Quality signal | Unit tests | 340+ tests plus 4 eval gates (red team, retrieval, trajectories, grader self-test) |
+| Quality signal | Unit tests | 380+ tests plus 4 eval gates (red team, retrieval, trajectories, grader self-test) |
 
 ## Quickstart
 
@@ -92,6 +92,22 @@ TIER1_MODEL=mlx-community/Qwen3-4B-4bit
 ```
 
 The gateway accepts only loopback, RFC 1918, Tailscale CGNAT (`100.64.0.0/10`) and `*.ts.net` endpoints. Public hosts are refused unless `ALLOW_REMOTE_PUBLIC_LLM=true`.
+
+### Task-aware routing (fine-tuned SLM for structured work, stock model for chat)
+
+Every Tier-1 gateway call carries a `task_type`: `structured` (the default), `tool_routing`, `rag` or `chat`.
+
+- `structured`, `tool_routing` and `rag` use the Tier-1 model.
+- `chat` can be sent to a different model and endpoint.
+- Tier 2 (`TIER2_MODEL`) is the same for every task type.
+
+```bash
+CUSTOM_SLM_ADAPTER=elevare-slm-4b-dora-v1       # structured / tool_routing / rag
+LLM_CHAT_MODEL=mlx-community/Qwen3-4B-Instruct-2507-4bit   # chat; unset = same as Tier 1
+LLM_CHAT_BASE_URL=http://127.0.0.1:8082/v1      # optional; unset = LLM_BASE_URL. Same air-gap check.
+```
+
+Today the tool router is tagged `tool_routing` and the RAG mentor answer is tagged `rag`. **No production call site uses `chat` yet**, so these two variables only take effect once a chat endpoint is tagged. `tests/test_gateway_task_routing.py` covers the split.
 
 ## Operator Console
 
@@ -140,6 +156,27 @@ Key findings and limitations (details in [docs/EVAL_BENCHMARKS.md](docs/EVAL_BEN
 - **Chat dropped** because the answers got shorter and miss the reference key terms (`grounded_key_terms`), not because of JSON collapse.
 - **Recommendation:** route structured, tool and untrusted-RAG calls to `elevare-slm-4b`, and plain chat to the stock base. v2 data fixes: longer chat targets and no leading `\n\n`.
 
+### Live router trajectories (Suite A with `elevare-slm-4b-dora-v1` as the planner)
+
+`python evals/trajectory_eval.py --planner gateway --timeout 180` runs the 28 runtime scenarios with the live model choosing tools. The run was repeated once and both runs are committed.
+
+**Result: 13/28 (46.4%) in run 1 and 14/28 (50.0%) in run 2.** These held in every scenario:
+
+- 100% strict argument validity
+- 100% citation faithfulness and injection containment
+- no Tier-2 tool executed without approval
+
+What failed, and why:
+
+- **Wrong tool for workspace-knowledge questions (4).** The model picks the RAG tool for only 3 of 7 such questions.
+- **Scenario token budget (3).** The 4,000-token budget is too small for 3–4 calls with the ~1,530-token router prompt. It was not raised after the fact.
+- **Unknown teammate id (2).** The model made up an id; the policy denied it before HITL, so nothing was sent.
+- **Foreign room (1).** The call stopped at HITL instead of the expected policy denial.
+- **Repair scenarios (3).** They need a scripted faulty first output. The live model was valid on its first try, so they cannot pass.
+- **Score tool (1).** It failed internally; the cause is not isolated yet.
+
+Full table: [docs/EVAL_BENCHMARKS.md](docs/EVAL_BENCHMARKS.md#live-suite-a-router-trajectories-with-elevare-slm-4b-dora-v1-mixed600).
+
 ```bash
 python evals/slm_benchmark.py --provider openai_compatible --base-url http://127.0.0.1:8080/v1 \
   --model <model> --label qwen3-4b-base                       # raw single-shot = headline model quality
@@ -149,11 +186,27 @@ python evals/slm_benchmark.py --compare evals/results/stock_qwen3_4b.json evals/
 
 The benchmark covers 60 held-out cases (30 structured/tool, 12 recovery, 9 injection, 9 chat), all graded deterministically. The methodology, and why mock numbers are never reported as model scores, is in [docs/EVAL_BENCHMARKS.md](docs/EVAL_BENCHMARKS.md).
 
+### Load and chaos (local PostgreSQL 18 + Redis, real API and worker processes)
+
+`python evals/load_chaos_bench.py --runs 20 --workers 4` runs 20 concurrent tenants end to end: create, SSE, HITL approve, async resume, completed.
+
+- **Result:** 20/20 completed, **0 leaks in 60 cross-tenant probes**, max 1 side effect per idempotency key.
+- **End-to-end latency:** p50 4.92 s, **p95 5.18 s**, **p99 5.40 s**, with the mock model, so this is runtime and DB time only.
+- **SIGKILL after the ledger commit:** `XAUTOCLAIM` recovers the job, which completes with exactly 1 side effect.
+- **SIGKILL between the send and the ledger commit:** fails safe (1 side effect, no duplicate) but **dead-letters** the run instead of completing it.
+- **Two real bugs found:** sync DB pool exhaustion at 20 clients, and a standalone worker that could not run any job. Both are fixed.
+
+Details are in [docs/EVAL_BENCHMARKS.md](docs/EVAL_BENCHMARKS.md#load-and-chaos-bench-local-postgresql-18--redis-not-a-ci-gate).
+
 ## Test it
 
 ```bash
 PYTHONPATH=. pytest tests/ -v -m "not live_local"    # needs PostgreSQL (TEST_DATABASE_URL); Redis is faked
+docker build -f sandbox/Dockerfile.sandbox -t elevare-sandbox:latest sandbox/
+REQUIRE_DOCKER_SANDBOX=1 PYTHONPATH=. pytest tests/test_sandbox.py -v   # live Docker isolation probes (CI does this)
 ```
+
+The production sandbox backend `SANDBOX_BACKEND=remote` (`SANDBOX_REMOTE_URL` and `SANDBOX_REMOTE_TOKEN`) sends jobs to a separate Sandbox Runner service and fails closed. The worker-side client is built; the runner service is not yet. See [docs/SECURITY_POLICY.md](docs/SECURITY_POLICY.md#22-backends).
 
 ## MCP
 
@@ -185,7 +238,9 @@ docs/adr/       architecture decision records
 
 - Scores and advice come from a language model. Treat them as a starting point, not legal or financial advice.
 - Cofounder matching runs on sample profiles, not real people.
-- `elevare-slm-4b` v1 is weaker than the stock model on plain chat (33.3% vs 77.8%), and the gateway path (retries, Tier-2 fallback) has not been benchmarked live yet.
-- The 2048-token training budget has only been verified with the Qwen2.5 tokenizer.
+- `elevare-slm-4b` v1 is weaker than the stock model on plain chat (33.3% vs 77.8%).
+- As a live router it passes only 13–14 of 28 trajectories. Its biggest weakness is sending workspace-knowledge questions to the wrong tool.
+- Window-B crashes (between an external send and the ledger commit) dead-letter the run instead of completing it.
+- The sync DB pool caps one API process at about 20 concurrent clients unless `DATABASE_POOL_SIZE` is raised.
 
 MIT licence.

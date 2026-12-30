@@ -1,0 +1,95 @@
+{
+  "suite": "load_chaos_bench",
+  "header": "LIVE RUNTIME BENCH (mock LLM)",
+  "env": {
+    "python": "3.11.8",
+    "platform": "darwin",
+    "llm_provider": "mock",
+    "rate_limit": "disabled for bench",
+    "claim_idle_ms": {
+      "load_workers": 60000,
+      "chaos_rescuer": 1000
+    },
+    "db_pool_size": 5,
+    "db_max_overflow": 10
+  },
+  "load": {
+    "runs": 20,
+    "tenants": 20,
+    "workers": 4,
+    "completed": 19,
+    "executed_true": 19,
+    "wall_time_s": 34.13,
+    "throughput_runs_per_s": 0.557,
+    "latency": {
+      "approve": {
+        "n": 20,
+        "p50_ms": 60.35,
+        "p95_ms": 1609.6,
+        "p99_ms": 24442.1,
+        "max_ms": 30150.23
+      },
+      "create_run": {
+        "n": 20,
+        "p50_ms": 335.31,
+        "p95_ms": 392.26,
+        "p99_ms": 393.43,
+        "max_ms": 393.72
+      },
+      "cross_tenant_probe": {
+        "n": 60,
+        "p50_ms": 66.2,
+        "p95_ms": 30111.25,
+        "p99_ms": 30200.07,
+        "max_ms": 30205.59
+      },
+      "e2e_run": {
+        "n": 19,
+        "p50_ms": 33671.73,
+        "p95_ms": 33860.66,
+        "p99_ms": 34053.36,
+        "max_ms": 34101.53
+      },
+      "get_run": {
+        "n": 39,
+        "p50_ms": 29.77,
+        "p95_ms": 3123.99,
+        "p99_ms": 30180.89,
+        "max_ms": 30199.84
+      },
+      "list_approvals": {
+        "n": 20,
+        "p50_ms": 55.4,
+        "p95_ms": 30112.79,
+        "p99_ms": 30168.07,
+        "max_ms": 30181.89
+      },
+      "sse_replay": {
+        "n": 215,
+        "p50_ms": 18.18,
+        "p95_ms": 155.89,
+        "p99_ms": 30121.84,
+        "max_ms": 30202.17
+      }
+    },
+    "cross_tenant": {
+      "probes": 60,
+      "leaks": 0,
+      "leak_details": []
+    },
+    "side_effects": {
+      "total": 19,
+      "distinct_keys": 19,
+      "max_per_key": 1
+    },
+    "errors": [
+      {
+        "client": 17,
+        "op": "approve",
+        "status": 500,
+        "body": "{\"error\":{\"message\":\"QueuePool limit of size 5 overflow 10 reached, connection timed out, timeout 30.00 (Background on this error at: https://sqlalche.me/e/21/3o7r)\",\"status_code\":500,\"request_id\":\"19"
+      }
+    ],
+    "error_count": 1
+  }
+}

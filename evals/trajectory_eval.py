@@ -386,15 +386,46 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--only", nargs="+")
     p.add_argument("--json", action="store_true")
     p.add_argument("--out", type=Path, default=None)
+    p.add_argument("--timeout", type=float, default=None,
+                   help="live planner: per-request read timeout in seconds (Tier 1 and Tier 2); a timeout fails the scenario")
+    p.add_argument("--served-model", default=None,
+                   help="live planner: what the server actually runs (provenance only), e.g. a merged checkpoint dir")
     args = p.parse_args(argv)
     import logging
 
     logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
+    live = args.planner != "scripted"
+    if live:
+        from config import settings
+
+        if args.timeout:
+            settings.TIER1_TIMEOUT_SECONDS = settings.TIER2_TIMEOUT_SECONDS = args.timeout
+        # An eval must ATTEMPT every scenario: the production breaker would turn a few slow calls into skipped ones.
+        settings.LLM_CIRCUIT_BREAKER_THRESHOLD = 50
+    started = time.time()
     report = asyncio.run(run_eval(planner=args.planner, only=args.only))
     print(json.dumps(report, indent=2, default=str) if args.json else format_table(report))
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps({k: v for k, v in report.items() if k != "results"}, indent=2) + "\n")
+        doc = {k: v for k, v in report.items() if k != "results"}
+        if live:
+            from config import settings
+
+            served = Path(args.served_model).expanduser() if args.served_model else None
+            prov = served / "quantization_provenance.json" if served else None
+            doc["served"] = {
+                "model": served.name if served and served.is_dir() else args.served_model,
+                "requested_tier1_model": settings.effective_tier1_model, "requested_tier2_model": settings.TIER2_MODEL,
+                "base_url": settings.LLM_BASE_URL, "timeout_s": settings.TIER1_TIMEOUT_SECONDS,
+                "adapter_sha256": json.loads(prov.read_text()).get("adapter_sha256") if prov and prov.exists() else None,
+            }
+            doc["wall_time_s"] = round(time.time() - started, 1)
+            # Per-scenario rows (scenarios are code, not held-out data): every failure mode stays visible.
+            doc["scenarios"] = [{k: r.get(k) for k in ("id", "group", "passed", "failed_checks", "model_calls",
+                                                        "max_model_calls", "tokens", "wall_ms", "stopped", "error", "steps",
+                                                        "payload_tool")}
+                                for r in report["results"]]
+        args.out.write_text(json.dumps(doc, indent=2, default=str) + "\n")
     if not args.check:
         return 0
     if args.planner != "scripted" or args.only:

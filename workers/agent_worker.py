@@ -30,6 +30,13 @@ from sqlalchemy.orm import Session
 from config import settings
 from db.database import SessionLocal
 from models.durable_models import AgentRun, AgentRunEvent, ApprovalRequest
+
+# Register every ORM table on Base.metadata before the first flush. Started on its own
+# (`python -m workers.agent_worker`, as docker-compose does), this process otherwise never imports the
+# `tenants`/`users` tables, and every job failed with NoReferencedTableError on agent_runs.user_id.
+import models.memory_models  # noqa: E402,F401
+import models.policy_models  # noqa: E402,F401
+import models.user_models  # noqa: E402,F401
 from services.agent_workflow import create_durable_workflow
 from services.approval_service import ApprovalService
 from services.checkpointer import CheckpointerManager, assert_thread_belongs_to_tenant

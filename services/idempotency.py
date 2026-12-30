@@ -1,8 +1,16 @@
 """
 Transactional PostgreSQL Idempotency Ledger
 ===========================================
-Guarantees at-most-once execution of external mutating tools across retries,
-worker crashes (SIGKILL), and duplicate HTTP requests.
+Deduplicates external mutating tools across retries, duplicate HTTP requests and worker
+crashes. What a SIGKILL actually does (measured by evals/load_chaos_bench.py, docs/EVAL_BENCHMARKS.md):
+
+* Killed AFTER the ledger row is COMPLETED (before the stream XACK): the reclaimed job replays the
+  stored result. Exactly one side effect, and the run completes.
+* Killed AFTER the external call but BEFORE COMPLETED: the row stays IN_PROGRESS. A retry inside
+  the lease gets 409 ConflictError, so there is no duplicate, but the worker's three immediate
+  retries run out and the job is dead-lettered. That fails safe, not at-most-once-and-done. Once
+  the lease expires, a later reclaim WOULD run the call again, because the ledger cannot know
+  whether the call landed. Exactly-once there needs the downstream API to take the idempotency key.
 
 Concurrency invariants:
 1. Initial acquisition uses atomic `INSERT ... ON CONFLICT (tenant_id, idempotency_key) DO NOTHING`.

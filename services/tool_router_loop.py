@@ -89,7 +89,7 @@ class GatewayPlanner:
     async def propose(self, messages: List[Dict[str, str]], *, run_id: str) -> PlannerOutput:
         res = await self.gateway.complete_messages(messages=messages, schema_model=ToolCallRequest, tier=self.tier,
                                                    task_name="tool_router", temperature=self.temperature,
-                                                   max_tokens=self.max_tokens)
+                                                   max_tokens=self.max_tokens, task_type="tool_routing")
         return PlannerOutput(res.raw_text, res.prompt_tokens, res.completion_tokens, res.latency_ms)
 
 

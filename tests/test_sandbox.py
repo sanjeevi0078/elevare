@@ -10,7 +10,9 @@ Docker-backed checks run only when a daemon and the `elevare-sandbox` image exis
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import os
 import shutil
 import subprocess
 from types import SimpleNamespace
@@ -203,11 +205,38 @@ def _docker_image_ready() -> bool:
         return False
 
 
-@pytest.mark.skipif(not _docker_image_ready(), reason="docker daemon or elevare-sandbox:latest image unavailable")
+# CI builds the image and sets REQUIRE_DOCKER_SANDBOX=1, so a broken image or daemon FAILS there instead of
+# silently skipping. Locally (no daemon / no image) these still skip.
+_REQUIRE_DOCKER = os.environ.get("REQUIRE_DOCKER_SANDBOX") == "1"
+needs_docker_sandbox = pytest.mark.skipif(
+    not _REQUIRE_DOCKER and not _docker_image_ready(), reason="docker daemon or elevare-sandbox:latest image unavailable")
+
+
+def _docker_runner() -> SandboxRunner:
+    if _REQUIRE_DOCKER:
+        assert _docker_image_ready(), "REQUIRE_DOCKER_SANDBOX=1 but the elevare-sandbox:latest image is not available"
+    return SandboxRunner(DockerSandboxBackend(image="elevare-sandbox:latest"), SandboxLimits(timeout_seconds=20))
+
+
+@needs_docker_sandbox
 def test_docker_backend_isolation_probes():
-    docker = SandboxRunner(DockerSandboxBackend(image="elevare-sandbox:latest"), SandboxLimits(timeout_seconds=20))
-    res = docker.run("self_test")
-    assert res.ok and res.result["network_blocked"] and res.result["uid"] == 65534
+    res = _docker_runner().run("self_test")
+    assert res.ok, res.error_summary
+    assert res.backend == "docker" and res.result["uid"] == 65534 and res.result["cwd_is_scratch"]
+    for probe in ("network_blocked", "dns_blocked", "subprocess_blocked", "fork_blocked",
+                  "write_outside_scratch_blocked", "read_etc_passwd_blocked", "import_ctypes_blocked",
+                  "scratch_write_allowed"):
+        assert res.result[probe] is True, probe
+    # The host's secrets (CI sets all of these) never reach the container's environment.
+    host_secrets = {"DATABASE_URL", "TEST_DATABASE_URL", "REDIS_URL", "JWT_SECRET_KEY", "SECRET_KEY", "LLM_API_KEY"}
+    assert not host_secrets & set(res.result["env_keys"]), res.result["env_keys"]
+
+
+@needs_docker_sandbox
+def test_docker_backend_runs_pdf_extract_job():
+    res = _docker_runner().run("pdf_extract", {"content_b64": base64.b64encode(make_pdf("Hello Docker Sandbox")).decode()})
+    assert res.ok and res.backend == "docker", res.error_summary
+    assert "Hello Docker Sandbox" in res.result["text"]
 
 
 # =============================================================================

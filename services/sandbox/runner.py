@@ -7,11 +7,13 @@ Callers (tools, ingestion, workers) depend ONLY on `SandboxRunner`; the backend 
 - `docker`  : ephemeral container per job (`--network=none --read-only --cap-drop=ALL ...`),
               optionally under gVisor (`SANDBOX_DOCKER_RUNTIME=runsc`).
 - `local`   : dev/test-only subprocess with rlimits + the guest's audit hook. Refused in production.
+- `remote`  : client for the separate Sandbox Runner service (`SANDBOX_REMOTE_URL` + `SANDBOX_REMOTE_TOKEN`),
+              see services/sandbox/remote_backend.py. Fails closed on timeout, 5xx and malformed replies.
 - `disabled`: every job fails closed with SANDBOX_UNAVAILABLE.
 
 Production target (docs/SECURITY_POLICY.md): a separate Sandbox Runner microservice owning the
 container runtime; the worker talks to it over an authenticated RPC and never holds the Docker
-socket. That service plugs in as one more `SandboxBackend`.
+socket. Its client is the `remote` backend.
 """
 
 from __future__ import annotations
@@ -228,6 +230,12 @@ def build_sandbox_runner(settings: Any = None) -> SandboxRunner:
         return SandboxRunner(
             DockerSandboxBackend(image=settings.SANDBOX_IMAGE, runtime=settings.SANDBOX_DOCKER_RUNTIME), limits
         )
+    if name == "remote":
+        from services.sandbox.remote_backend import RemoteSandboxRunner
+
+        if not settings.SANDBOX_REMOTE_URL:
+            raise SandboxConfigurationError("SANDBOX_BACKEND=remote requires SANDBOX_REMOTE_URL")
+        return SandboxRunner(RemoteSandboxRunner(settings.SANDBOX_REMOTE_URL, settings.SANDBOX_REMOTE_TOKEN), limits)
     if name == "disabled":
         return SandboxRunner(DisabledBackend(), limits)
     raise SandboxConfigurationError(f"unknown SANDBOX_BACKEND {name!r}")

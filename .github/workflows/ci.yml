@@ -63,8 +63,30 @@ jobs:
         export PYTHONPATH=.
         alembic upgrade head
 
+    - name: Build sandbox image (live Docker isolation tests)
+      # ubuntu-latest ships a Docker daemon; the image holds only the guest entrypoint (no app code, no secrets).
+      run: docker build -f sandbox/Dockerfile.sandbox -t elevare-sandbox:latest sandbox/
+
+    - name: Run sandbox tests live against Docker
+      env:
+        DATABASE_URL: postgresql+asyncpg://elevare:elevare_test_password@localhost:5432/elevare_test
+        TEST_DATABASE_URL: postgresql+asyncpg://elevare:elevare_test_password@localhost:5432/elevare_test
+        REDIS_URL: redis://localhost:6379/0
+        ENVIRONMENT: testing
+        TESTING: "True"
+        LLM_PROVIDER: mock
+        ALLOW_REMOTE_PUBLIC_LLM: "false"
+        EMBEDDING_MODE: lexical
+        JWT_SECRET_KEY: ci-test-jwt-secret-key-32-bytes-minimum
+        SECRET_KEY: ci-test-app-secret-key-32-bytes-minimum
+        REQUIRE_DOCKER_SANDBOX: "1"  # a missing image/daemon fails the job instead of skipping
+      run: |
+        export PYTHONPATH=.
+        pytest tests/test_sandbox.py -v -rs
+
     - name: Run Tests
       env:
+        REQUIRE_DOCKER_SANDBOX: "1"
         DATABASE_URL: postgresql+asyncpg://elevare:elevare_test_password@localhost:5432/elevare_test
         TEST_DATABASE_URL: postgresql+asyncpg://elevare:elevare_test_password@localhost:5432/elevare_test
         REDIS_URL: redis://localhost:6379/0

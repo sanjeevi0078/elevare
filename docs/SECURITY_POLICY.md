@@ -133,6 +133,7 @@ Error codes are `TIMEOUT`, `MEMORY_LIMIT`, `OUTPUT_LIMIT`, `POLICY_VIOLATION`, `
 |---|---|---|
 | `local` | **dev/test only** | A `python -I -B` child process in its own session, with a fresh scratch cwd and a minimal env (PATH, LANG, PYTHONHASHSEED, PYTHONDONTWRITEBYTECODE). rlimits: CPU, FSIZE 16 MB, NOFILE 64, no core dumps. A wall-clock kill of the process group. A memory watchdog. |
 | `docker` | dev (opt-in profile) / production via the runner service | Container flags: `--network=none --read-only --tmpfs /tmp:noexec,nosuid,nodev,16m --cap-drop=ALL --security-opt=no-new-privileges --user=65534:65534 --ipc=none --pids-limit --memory(=swap) --cpus --ulimit nofile/fsize/core --log-driver=none --rm`. Optional `--runtime=runsc`. No volumes, no socket. |
+| `remote` | production worker → Sandbox Runner service | The worker-side client (`services/sandbox/remote_backend.py`): `POST {SANDBOX_REMOTE_URL}/v1/jobs` with a bearer `SANDBOX_REMOTE_TOKEN`. The URL must pass the model gateway's air-gap guard, with public hosts never allowed. Fails closed: timeout → `TIMEOUT`; transport error, 5xx, 401/403 → `SANDBOX_UNAVAILABLE`; 400/422 → `INVALID_JOB`; oversized, non-JSON, wrong-job or schema-invalid replies → `SANDBOX_CRASHED`. Redirects are never followed. |
 | `disabled` | anywhere | Every job returns `SANDBOX_UNAVAILABLE`. |
 | `auto` (default) | – | `docker` when `ENVIRONMENT=production`, otherwise `local`. |
 
@@ -171,14 +172,17 @@ Error codes are `TIMEOUT`, `MEMORY_LIMIT`, `OUTPUT_LIMIT`, `POLICY_VIOLATION`, `
 - **A separate service.** Only the runner talks to a container runtime. The worker has **zero** Docker socket access. A compromised worker can submit jobs but cannot start arbitrary containers, mount host paths or reach the runtime API.
 - The runner runs on a dedicated node pool with egress denied at the network layer, so the guest's `--network=none` is not the only egress control. It has no access to the application DB, Redis or secrets.
 - The guest image is pinned by digest and rebuilt with dependency updates. The runner enforces the limits itself and ignores client-supplied values above its caps.
-- The worker side needs only a new `SandboxBackend` implementation (`RemoteBackend`, not yet built). Tools, policy and tests do not change.
+- **Worker side: built.** `SANDBOX_BACKEND=remote` selects `RemoteSandboxRunner`, a `SandboxBackend` behind the unchanged `SandboxRunner`, so tools, policy and tests do not change. `tests/test_sandbox_remote_backend.py` covers every fail-closed branch and a real TCP round trip, including a read timeout, against a stub runner on 127.0.0.1.
+- **Not built yet:** the runner service itself, and mTLS / workload identity. Today the client authenticates with a bearer token, over HTTPS when the URL is `https`. Client certificates are the next step before production.
 
 ---
 
 ## 3. Verification
 
 ```bash
-pytest tests/test_policy_engine.py tests/test_sandbox.py tests/test_mcp_streamable_http.py -v
+pytest tests/test_policy_engine.py tests/test_sandbox.py tests/test_sandbox_remote_backend.py tests/test_mcp_streamable_http.py -v
+# CI builds sandbox/Dockerfile.sandbox and runs tests/test_sandbox.py with REQUIRE_DOCKER_SANDBOX=1, so the live
+# Docker isolation probes (no network/DNS/fork/subprocess/ctypes, uid 65534, no host secrets) fail instead of skipping.
 python -m evals.adversarial_security_eval --check   # 46 red-team cases, gate = 100%
 ```
 

@@ -109,6 +109,12 @@ class Settings(BaseSettings):
     TIER2_MODEL: str = Field(default="mlx-community/Qwen3-8B")
     CUSTOM_SLM_ADAPTER: Optional[str] = Field(default=None)
 
+    # Task-aware routing (compound AI): Tier-1 calls made with task_type="chat" go to this model/endpoint.
+    # structured / tool_routing / rag stay on Tier 1 (the fine-tuned elevare-slm-4b). Both default to Tier 1,
+    # so routing is a no-op until set, e.g. LLM_CHAT_MODEL=mlx-community/Qwen3-4B-Instruct-2507-4bit.
+    LLM_CHAT_MODEL: Optional[str] = Field(default=None)
+    LLM_CHAT_BASE_URL: Optional[str] = Field(default=None)
+
     # Per-tier decoding & timeout controls (never rely on mlx_lm.server 512 default)
     TIER1_TEMPERATURE: float = Field(default=0.0, ge=0.0, le=2.0)
     TIER2_TEMPERATURE: float = Field(default=0.2, ge=0.0, le=2.0)
@@ -219,7 +225,11 @@ class Settings(BaseSettings):
     # auto -> "docker" in production, "local" otherwise. "local" is a dev/test-only
     # subprocess backend (defense in depth, NOT an isolation boundary) and is refused at
     # startup when ENVIRONMENT=production. See docs/SECURITY_POLICY.md.
-    SANDBOX_BACKEND: Literal["auto", "docker", "local", "disabled"] = Field(default="auto")
+    SANDBOX_BACKEND: Literal["auto", "docker", "local", "remote", "disabled"] = Field(default="auto")
+    # remote = the worker-side client for the separate Sandbox Runner service (services/sandbox/remote_backend.py).
+    # The URL must be internal (loopback / RFC1918 / Tailscale / single-label host); the token is a bearer secret.
+    SANDBOX_REMOTE_URL: Optional[str] = Field(default=None)
+    SANDBOX_REMOTE_TOKEN: str = Field(default="")
     SANDBOX_IMAGE: str = Field(default="elevare-sandbox:latest")
     SANDBOX_DOCKER_RUNTIME: Optional[str] = Field(
         default=None, description="OCI runtime for sandbox containers, e.g. 'runsc' (gVisor) in production."
@@ -350,6 +360,14 @@ class Settings(BaseSettings):
     @property
     def effective_tier2_base_url(self) -> str:
         return self.TIER2_BASE_URL or self.LLM_BASE_URL
+
+    @property
+    def effective_chat_model(self) -> str:
+        return self.LLM_CHAT_MODEL or self.effective_tier1_model
+
+    @property
+    def effective_chat_base_url(self) -> str:
+        return self.LLM_CHAT_BASE_URL or self.LLM_BASE_URL
 
 
 settings = Settings()
